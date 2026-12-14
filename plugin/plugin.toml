@@ -1,0 +1,6 @@
+schema = 1
+id = "maternix"
+name = "Matrix"
+version = "0.2.0"
+description = "Read and send Matrix messages in a native Tern tab."
+window = "window.luau"

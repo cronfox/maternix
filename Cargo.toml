@@ -1,0 +1,34 @@
+[package]
+name = "maternix"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.96"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+dirs = "6"
+futures-util = "0.3"
+imbl = "7"
+jiff = { version = "1", default-features = false, features = ["tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
+libc = "0.2"
+matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption", "local-server", "sqlite", "rustls-aws-lc-rs"] }
+matrix-sdk-crypto = { version = "0.20", default-features = false }
+matrix-sdk-ui = "0.20"
+mime = "0.3"
+ruma = { version = "0.18", features = ["markdown"] }
+ruma-html = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tern-sdk = "0.2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+unicode-segmentation = "1"
+url = "2"
+zeroize = "1"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
