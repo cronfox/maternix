@@ -4,7 +4,14 @@ A Matrix client in a native [Tern](https://stencil.so/tern) tab. The Luau plugin
 
 ## Install
 
-Requires a Unix desktop (tested on Linux), Tern 0.9.38 or later, Rust 1.96 or later, and SQLite development files. From this checkout:
+With Tern 1.0.1 or later, install the executable and plugin directly from GitHub:
+
+```sh
+cargo install --locked --git https://github.com/cronfox/maternix
+tern plugin install github.com/cronfox/maternix/plugin
+```
+
+Both installation methods require a Unix desktop (tested on Linux), Rust 1.96 or later, and SQLite development files. For a local checkout with Tern 0.9.38 or later:
 
 ```sh
 cargo install --locked --path .
