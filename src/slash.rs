@@ -85,6 +85,7 @@ pub(crate) enum Effect {
         user: OwnedUserId,
         device: OwnedDeviceId,
     },
+    Settings,
     Toggle(Preference),
 }
 
@@ -103,6 +104,12 @@ enum Domain {
 }
 
 const LOCAL: &[Spec] = &[
+    Spec {
+        name: "setting",
+        aliases: &["settings"],
+        usage: "/setting",
+        confirm: false,
+    },
     Spec {
         name: "help",
         aliases: &[],
@@ -360,6 +367,7 @@ async fn local(cx: &Context<'_>, name: &str, args: &str) -> Result<Effect> {
         name => {
             ensure!(args.trim().is_empty(), "Usage: /{name}");
             Ok(match name {
+                "setting" => Effect::Settings,
                 "quit" => Effect::Quit,
                 "logout" => Effect::Logout,
                 "clearcache" => {

@@ -79,41 +79,36 @@ pub(crate) fn build(app: &App) -> View<Msg> {
         );
     }
     actions = actions.child(ui::badge(status).key("status").tone(tone));
-    if chat.security_page {
-        actions = actions.child(ui::button("Back to chat").key("back").on_click(Msg::Rooms));
-    } else {
-        if incoming {
-            actions = actions.child(
-                ui::button(if app.narrow() {
-                    "Verify"
-                } else {
-                    "Verification request"
-                })
-                .key("verify-request")
-                .variant("primary")
-                .on_click(Msg::Security),
-            );
-        }
+    if incoming {
         actions = actions.child(
-            ui::button("")
-                .key("choose-room")
-                .icon("search")
-                .title("Switch rooms (Alt+R)")
-                .variant("quiet")
-                .on_click(Msg::OpenRoomPicker),
-        );
-        actions = actions.child(
-            ui::button("")
-                .key("settings")
-                .icon("gear")
-                .title("Settings")
-                .variant("quiet")
-                .on_click(Msg::Security),
+            ui::button(if app.narrow() {
+                "Verify"
+            } else {
+                "Verification request"
+            })
+            .key("verify-request")
+            .variant("primary")
+            .on_click(Msg::OpenSettings),
         );
     }
+    actions = actions.child(
+        ui::button("")
+            .key("choose-room")
+            .icon("search")
+            .title("Switch rooms (Alt+R)")
+            .variant("quiet")
+            .on_click(Msg::OpenRoomPicker),
+    );
+    actions = actions.child(
+        ui::button("")
+            .key("settings")
+            .icon("gear")
+            .title("Settings")
+            .variant("quiet")
+            .on_click(Msg::OpenSettings),
+    );
     let head = head.child(actions);
     let mut main = vec![head.into()];
-    main.extend(notice);
     let (shortcut, hint) = match app.send_key {
         SendKey::Enter => ("Enter sends", "Enter to send · Shift+Enter for a new line"),
         SendKey::CtrlEnter => (
@@ -121,29 +116,13 @@ pub(crate) fn build(app: &App) -> View<Msg> {
             "Ctrl+Enter to send · Enter or Shift+Enter for a new line",
         ),
     };
-    if let Some(warning) = app.shortcut_notice {
-        main.push(
-            ui::text(spans![ui::span(warning).style("warning")])
-                .key("shortcut-notice")
-                .into(),
-        );
-    }
-    if chat.security_page {
-        main.push(
-            ui::card()
-                .key("keyboard")
-                .head("Send shortcut")
-                .child(
-                    ui::button(shortcut)
-                        .key("send-key")
-                        .title("Change send shortcut")
-                        .on_click(Msg::ToggleSendKey),
-                )
-                .child(ui::text(spans![ui::span(hint).style("muted")]).key("hint"))
-                .into(),
-        );
-        main.extend(security(chat, &security_state));
-        return View::new().main(main);
+    let mut notices = notice.into_iter().chain(app.shortcut_notice.map(|warning| {
+        ui::text(spans![ui::span(warning).style("warning")])
+            .key("shortcut-notice")
+            .into()
+    }));
+    if chat.settings.is_none() {
+        main.extend(notices.by_ref());
     }
     let workspace = ui::col()
         .key("workspace")
@@ -152,8 +131,34 @@ pub(crate) fn build(app: &App) -> View<Msg> {
         .children(main)
         .child(room_view(app, chat));
     let mut view = View::new().main(tern_sdk::nodes![workspace]);
-    if let Some(picker) = &app.file_picker {
-        view = view.layer(tern_sdk::nodes![picker.view()]);
+    if let Some(settings) = &chat.settings {
+        let panel = ui::overlay()
+            .key("settings")
+            .head("Settings")
+            .size("lg")
+            .modal(true)
+            .end(
+                ui::button("Close")
+                    .key("close")
+                    .title("Close settings (Esc)")
+                    .variant("quiet")
+                    .on_click(Msg::CloseSettings),
+            )
+            .children(notices)
+            .child(
+                ui::card()
+                    .key("keyboard")
+                    .head("Send shortcut")
+                    .child(
+                        ui::button(shortcut)
+                            .key("send-key")
+                            .title("Change send shortcut")
+                            .on_click(Msg::ToggleSendKey),
+                    )
+                    .child(ui::text(spans![ui::span(hint).style("muted")]).key("hint")),
+            )
+            .children(security(&settings.recovery, &security_state));
+        view = view.layer(tern_sdk::nodes![panel]);
     } else if let Some(viewer) = app.viewer() {
         view = view.layer(tern_sdk::nodes![original_image(viewer)]);
     } else if let Some(dialog) = &app.slash_dialog {
@@ -173,33 +178,21 @@ pub(crate) fn build(app: &App) -> View<Msg> {
         let editing = draft.is_some_and(|d| d.editing.is_some());
         let reading = draft.is_some_and(|d| d.reading_files);
         let files = draft.map_or(&[][..], |d| d.attachments.as_slice());
-        let mut attach = ui::button("")
-            .key("attach")
-            .icon("file-plus")
-            .variant("quiet")
-            .title("Attach file (Alt+A)")
-            .aria("Attach file")
-            .busy(reading)
-            .on_click(Msg::Attach(generation));
-        if editing || sending {
-            attach = attach.disabled("Finish editing or sending first");
-        }
         let mut send = ui::button(if editing { "Save" } else { "Send" })
             .key("send")
             .title(hint)
             .variant("primary")
-            .busy(sending)
+            .busy(sending || reading)
             .on_click(Msg::Send(generation));
         if reading {
             send = send.disabled("Reading attachments…");
         } else if text.trim().is_empty() && files.is_empty() {
-            send = send.disabled("Write a message or attach a file first");
+            send = send.disabled("Write a message or paste an attachment first");
         }
         let composer = ui::row()
             .key("composer")
             .gap("sm")
             .align("end")
-            .child(attach)
             .child(
                 ui::editor()
                     .key(format!("editor-{generation}"))
@@ -296,7 +289,7 @@ pub(crate) fn build(app: &App) -> View<Msg> {
         }
         dock.push(composer.into());
         view = view.dock(dock);
-    } else if !chat.security_page && chat.selected.is_none() {
+    } else if chat.selected.is_none() {
         let draft = &chat.global_command;
         let command = ui::input()
             .key("entry")
@@ -806,7 +799,7 @@ fn message(app: &App, chat: &Chat, selected: &Selected, entry: Entry<'_>) -> Nod
     }
 }
 
-fn security(chat: &Chat, state: &crate::verification::Snapshot) -> Vec<Node<Msg>> {
+fn security(recovery: &Secret, state: &crate::verification::Snapshot) -> Vec<Node<Msg>> {
     let mut devices = ui::col().key("devices").gap("sm").child(
         ui::row()
             .key("head")
@@ -909,7 +902,7 @@ fn security(chat: &Chat, state: &crate::verification::Snapshot) -> Vec<Node<Msg>
     }
     views.push(ui::card().key("recovery").head("Restore encryption keys").max(Bound::w(Extent::Ch(64.0)))
         .child(ui::text("Use the recovery key you already saved for this Matrix account. This does not create or reset a backup.").key("info"))
-        .child(secret("Recovery key", Field::Recovery, &chat.recovery).key("key").readonly(state.recovering))
+        .child(secret("Recovery key", Field::Recovery, recovery).key("key").readonly(state.recovering))
         .child(ui::button("Recover keys").key("submit").variant("primary").busy(state.recovering).on_click(Msg::Recover)).into());
     views.push(devices.into());
     views

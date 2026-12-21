@@ -419,7 +419,7 @@ pub(crate) fn command_denial(
 }
 
 fn source(chat: &Chat, field: Field, narrow: bool) -> Option<Source<'_>> {
-    if chat.security_page {
+    if chat.settings.is_some() {
         return None;
     }
     let (draft, selected) = match field {
@@ -442,7 +442,7 @@ fn source(chat: &Chat, field: Field, narrow: bool) -> Option<Source<'_>> {
 
 impl App {
     fn completion_field(&self) -> Option<Field> {
-        if self.room_picker.is_some() || self.slash_dialog.is_some() || self.file_picker.is_some() {
+        if self.room_picker.is_some() || self.slash_dialog.is_some() {
             return None;
         }
         let field = self.focused?;

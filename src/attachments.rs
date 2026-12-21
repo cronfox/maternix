@@ -16,7 +16,7 @@ use matrix_sdk::{
 };
 use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource, Timeline};
 
-use crate::{App, Command, Draft, Field, file_picker, matrix, paste};
+use crate::{App, Command, Draft, Field, matrix, paste};
 
 pub(crate) const MAX_MIB: usize = 64;
 pub(crate) const MAX_BYTES: usize = MAX_MIB * 1024 * 1024;
@@ -292,7 +292,7 @@ impl App {
         let selected = chat.selected.as_ref()?;
         if selected.token.generation != generation
             || selected.entries.is_none()
-            || chat.security_page
+            || chat.settings.is_some()
             || (narrow && chat.browsing_rooms)
             || self.room_picker.is_some()
             || self.slash_dialog.is_some()
@@ -306,26 +306,6 @@ impl App {
             return None;
         }
         Some((&selected.token, draft))
-    }
-
-    pub(crate) fn open_file_picker(&mut self, generation: u64) {
-        if self.attachment_target(generation).is_some() {
-            self.focus(Some(Field::Compose(generation)));
-            self.file_picker = Some(file_picker::FilePicker::new());
-        }
-    }
-
-    pub(crate) fn picker_outcome(&mut self, outcome: file_picker::Outcome) {
-        if matches!(outcome, file_picker::Outcome::Stay) {
-            return;
-        }
-        self.file_picker = None;
-        self.focus_pending = true;
-        if let file_picker::Outcome::Attach(path) = outcome
-            && let Some(Field::Compose(generation)) = self.focused
-        {
-            self.attach_paths(generation, vec![path]);
-        }
     }
 
     fn attach_paths(&mut self, generation: u64, paths: Vec<PathBuf>) {

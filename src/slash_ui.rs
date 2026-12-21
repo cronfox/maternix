@@ -194,7 +194,7 @@ impl App {
         let Some(chat) = self
             .chat
             .as_mut()
-            .filter(|chat| chat.selected.is_none() && !chat.security_page)
+            .filter(|chat| chat.selected.is_none() && chat.settings.is_none())
         else {
             return;
         };
@@ -321,8 +321,9 @@ impl App {
             && self.focused != Some(Field::GlobalCommand);
         let orphan_navigation =
             vacant_view && matches!(result, Ok(Effect::Open { .. } | Effect::Done(_)));
-        let foreground =
-            !chat.security_page && self.slash_dialog.is_none() && (same_view || orphan_navigation);
+        let foreground = chat.settings.is_none()
+            && self.slash_dialog.is_none()
+            && (same_view || orphan_navigation);
         let Some(draft) = origin
             .as_ref()
             .map_or(Some(&mut chat.global_command), |origin| {
@@ -413,10 +414,9 @@ impl App {
                 };
                 self.focus(Some(Field::Compose(origin.generation)));
             }
+            Effect::Settings => self.action(Msg::OpenSettings),
             Effect::VerifyDevice { user, device } => {
-                chat.security_page = true;
-                self.focus(None);
-                self.security(crate::verification::Command::StartPeer(user, device));
+                self.open_settings(crate::verification::Command::StartPeer(user, device));
             }
             Effect::Toggle(preference) => {
                 use crate::slash::Preference::*;

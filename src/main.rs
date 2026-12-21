@@ -6,7 +6,6 @@ compile_error!("Maternix requires Unix profile permissions.");
 mod attachments;
 mod completion;
 mod editor;
-mod file_picker;
 mod matrix;
 mod oauth;
 mod paste;
@@ -53,7 +52,6 @@ pub(crate) enum Field {
     Callback,
     Recovery,
     RoomPicker,
-    FilePicker,
     SlashSecret,
     SlashPath,
     GlobalCommand,
@@ -67,9 +65,8 @@ impl Field {
             Self::Username => "main.signin.username".into(),
             Self::Password => "main.signin.password".into(),
             Self::Callback => "main.browser.callback".into(),
-            Self::Recovery => "main.recovery.key".into(),
+            Self::Recovery => "layer.settings.recovery.key".into(),
             Self::RoomPicker => "layer.room-picker.query".into(),
-            Self::FilePicker => "layer.file-picker.path".into(),
             Self::SlashSecret => "layer.slash-dialog.secret".into(),
             Self::SlashPath => "layer.slash-dialog.path".into(),
             Self::GlobalCommand => "dock.global-command.entry".into(),
@@ -96,10 +93,7 @@ pub(crate) enum Msg {
     Complete(Field, String),
     ToggleSendKey,
     Send(u64),
-    Attach(u64),
     RemoveAttachment(u64, u64),
-    PickFile(String),
-    CloseFilePicker,
     SubmitSlashDialog,
     CloseSlashDialog,
     RunGlobalCommand,
@@ -109,8 +103,8 @@ pub(crate) enum Msg {
     CancelReply(u64),
     History,
     RetrySend(TimelineEventItemId),
-    Security,
-    Rooms,
+    OpenSettings,
+    CloseSettings,
     RefreshDevices,
     Verify(OwnedDeviceId),
     Accept(u64),
@@ -297,6 +291,12 @@ fn message_keys(entries: &Entries) -> impl DoubleEndedIterator<Item = &str> {
         .filter_map(|item| matrix::entry(item).map(|entry| entry.key))
 }
 
+#[derive(Default)]
+struct Settings {
+    recovery: Secret,
+    editing_key: bool,
+}
+
 pub(crate) struct Chat {
     user: String,
     connection: Connection,
@@ -305,10 +305,9 @@ pub(crate) struct Chat {
     drafts: HashMap<OwnedRoomId, Draft>,
     global_command: Draft,
     browsing_rooms: bool,
-    security_page: bool,
+    settings: Option<Settings>,
     security: mpsc::Sender<verification::Command>,
     security_state: watch::Receiver<verification::Snapshot>,
-    recovery: Secret,
 }
 
 pub(crate) struct App {
@@ -316,7 +315,6 @@ pub(crate) struct App {
     chat: Option<Chat>,
     login: Login,
     room_picker: Option<RoomPicker>,
-    file_picker: Option<file_picker::FilePicker>,
     native_attachments: bool,
     completion: Completion,
     slash_dialog: Option<slash_ui::Dialog>,
@@ -362,7 +360,6 @@ impl App {
         if was_narrow != self.narrow()
             && let Some(chat) = self.chat.as_ref()
             && chat.browsing_rooms
-            && !chat.security_page
             && let Some(selected) = chat.selected.as_ref().filter(|s| s.entries.is_some())
         {
             self.focus((!self.narrow()).then_some(Field::Compose(selected.token.generation)));
@@ -373,7 +370,7 @@ impl App {
         let narrow = self.narrow();
         let chat = self.chat.as_mut()?;
         let scroll = chat.selected.as_mut()?.scroll.take();
-        if chat.security_page || (narrow && chat.browsing_rooms) {
+        if narrow && chat.browsing_rooms {
             return None;
         }
         scroll
@@ -384,7 +381,7 @@ impl App {
         let chat = self.chat.as_mut()?;
         let selected = chat.selected.as_mut()?;
         let at = selected.reader.reveal.take()?;
-        if self.focused.is_some() || chat.security_page || (narrow && chat.browsing_rooms) {
+        if self.focused.is_some() || (narrow && chat.browsing_rooms) {
             return None;
         }
         let key = view::message_key(selected.token.generation, selected.reader.key.as_deref()?);
@@ -409,7 +406,7 @@ impl App {
         let Some(chat) = self.chat.as_ref() else {
             return;
         };
-        if chat.security_page || !chat.rooms.iter().any(|r| r.id == room) {
+        if chat.settings.is_some() || !chat.rooms.iter().any(|r| r.id == room) {
             return;
         }
         if let Some(selected) = chat
@@ -506,7 +503,7 @@ impl App {
         let Some(chat) = self
             .chat
             .as_mut()
-            .filter(|chat| !chat.security_page && !(narrow && chat.browsing_rooms))
+            .filter(|chat| !(narrow && chat.browsing_rooms))
         else {
             return;
         };
@@ -581,7 +578,6 @@ impl App {
                 reauth,
             } => {
                 self.close_slash_dialog();
-                self.file_picker = None;
                 self.chat = None;
                 self.close_room_picker();
                 self.busy = false;
@@ -641,10 +637,9 @@ impl App {
                     drafts: HashMap::new(),
                     global_command: Draft::default(),
                     browsing_rooms: false,
-                    security_page: false,
+                    settings: None,
                     security,
                     security_state,
-                    recovery: Secret::default(),
                 });
                 self.focus(None);
             }
@@ -661,7 +656,6 @@ impl App {
                     .is_some_and(|s| !rooms.iter().any(|room| room.id == s.token.room))
                 {
                     chat.selected = None;
-                    self.file_picker = None;
                     self.focused = None;
                     self.focus_pending = true;
                 }
@@ -676,7 +670,7 @@ impl App {
                     && self.focused != Some(Field::GlobalCommand)
                     && !chat.drafts.values().any(|draft| draft.sending)
                     && self.slash_dialog.is_none()
-                    && !chat.security_page
+                    && chat.settings.is_none()
                     && !narrow
                 {
                     let first = chat.rooms.first().map(|r| r.id.clone());
@@ -690,7 +684,6 @@ impl App {
                 if let Some(selected) = chat.selected.as_mut().filter(|s| s.token == token) {
                     let first = selected.entries.is_none();
                     if self.focused.is_none()
-                        && !chat.security_page
                         && !(narrow && chat.browsing_rooms)
                         && let Some(previous) = &selected.entries
                     {
@@ -726,7 +719,7 @@ impl App {
                             return;
                         }
                         selected.scroll = Some(ScrollBy::End);
-                        if !(chat.security_page || (narrow && chat.browsing_rooms)) {
+                        if !(narrow && chat.browsing_rooms) {
                             self.focus(Some(Field::Compose(token.generation)));
                         }
                     }
@@ -895,8 +888,12 @@ impl App {
     }
 
     fn input(&mut self, field: Field, input: editor::Input<'_>) -> bool {
-        if let Some(picker) = &mut self.file_picker {
-            return field == Field::FilePicker && picker.input(input);
+        if let Some(chat) = &mut self.chat
+            && let Some(settings) = &mut chat.settings
+        {
+            return field == Field::Recovery
+                && !chat.security_state.borrow().recovering
+                && settings.recovery.input(input);
         }
         if self.viewer().is_some() {
             return false;
@@ -930,8 +927,7 @@ impl App {
             Field::GlobalCommand
                 if self.slash_dialog.is_none()
                     && let Some(chat) = self.chat.as_mut()
-                    && chat.selected.is_none()
-                    && !chat.security_page =>
+                    && chat.selected.is_none() =>
             {
                 !chat.global_command.sending && chat.global_command.editor.input(input, false)
             }
@@ -945,18 +941,10 @@ impl App {
                 .as_mut()
                 .and_then(slash_ui::Dialog::path)
                 .is_some_and(|path| path.input(input, false)),
-            Field::Recovery
-                if let Some(chat) = self.chat.as_mut()
-                    && chat.security_page
-                    && !chat.security_state.borrow().recovering =>
-            {
-                chat.recovery.input(input)
-            }
             Field::Compose(generation)
                 if self.room_picker.is_none()
                     && self.slash_dialog.is_none()
                     && let Some(chat) = self.chat.as_mut()
-                    && !chat.security_page
                     && !(narrow && chat.browsing_rooms)
                     && let Some(selected) = chat
                         .selected
@@ -991,18 +979,65 @@ impl App {
         }
     }
 
+    fn open_settings(&mut self, command: verification::Command) {
+        let Some(chat) = &mut self.chat else { return };
+        chat.settings = Some(Settings::default());
+        self.completion = Completion::default();
+        self.focus_pending = true;
+        self.security(command);
+    }
+
+    fn settings_action(&mut self, msg: Msg) {
+        use Msg::*;
+        let Some(chat) = &mut self.chat else { return };
+        let Some(settings) = &mut chat.settings else {
+            return;
+        };
+        match msg {
+            CloseSettings => {
+                chat.settings = None;
+                self.focus_pending = true;
+            }
+            Focus(Field::Recovery) => {
+                settings.editing_key = true;
+                self.focus_pending = true;
+            }
+            ToggleSendKey => self.send_key = self.send_key.toggled(),
+            RefreshDevices => self.security(verification::Command::RefreshDevices),
+            Verify(id) => self.security(verification::Command::Start(id)),
+            Accept(id) => self.security(verification::Command::Accept(id)),
+            Confirm(id) => self.security(verification::Command::Confirm(id)),
+            Cancel(id) => self.security(verification::Command::Cancel(id)),
+            Recover
+                if !settings.recovery.is_empty() && !chat.security_state.borrow().recovering =>
+            {
+                if let Ok(permit) = chat.security.try_reserve() {
+                    let room = chat.selected.as_ref().map(|s| s.token.room.clone());
+                    permit.send(verification::Command::Recover(
+                        settings.recovery.take(),
+                        room,
+                    ));
+                    self.notice = None;
+                } else {
+                    self.notice = Some("Security tools are busy. Try again.".into());
+                }
+            }
+            _ => (),
+        }
+    }
+
     fn action(&mut self, msg: Msg) {
         use Msg::*;
         let narrow = self.narrow();
+        if self
+            .chat
+            .as_ref()
+            .is_some_and(|chat| chat.settings.is_some())
+        {
+            self.settings_action(msg);
+            return;
+        }
         match msg {
-            CloseFilePicker => self.picker_outcome(file_picker::Outcome::Close),
-            PickFile(id) => {
-                if let Some(picker) = &mut self.file_picker {
-                    let outcome = picker.pick(&id);
-                    self.picker_outcome(outcome);
-                }
-            }
-            _ if self.file_picker.is_some() => (),
             CloseImage => {
                 if let Some(selected) = self.chat.as_mut().and_then(|chat| chat.selected.as_mut()) {
                     selected.viewer = None;
@@ -1013,7 +1048,6 @@ impl App {
             SubmitSlashDialog => self.submit_slash_dialog(),
             CloseSlashDialog => self.close_slash_dialog(),
             _ if self.slash_dialog.is_some() => (),
-            Attach(generation) => self.open_file_picker(generation),
             RemoveAttachment(generation, id) => self.remove_attachment(generation, id),
             OpenImage(generation, key) => self.open_image(generation, key),
             RunGlobalCommand => self.run_global_command(),
@@ -1092,7 +1126,7 @@ impl App {
             }
             Open(room) => self.open(room),
             OpenRoomPicker => {
-                if let Some(chat) = self.chat.as_ref().filter(|chat| !chat.security_page) {
+                if let Some(chat) = self.chat.as_ref() {
                     let current = chat.selected.as_ref().map(|s| s.token.room.clone());
                     self.room_picker = Some(RoomPicker::new(current));
                     self.focus_pending = true;
@@ -1122,7 +1156,6 @@ impl App {
                     self.focus(None);
                 }
             }
-            ToggleSendKey => self.send_key = self.send_key.toggled(),
             Send(generation) => {
                 let Some(chat) = &mut self.chat else { return };
                 let Some(selected) = chat
@@ -1132,10 +1165,7 @@ impl App {
                 else {
                     return;
                 };
-                if self.room_picker.is_some()
-                    || chat.security_page
-                    || (narrow && chat.browsing_rooms)
-                {
+                if self.room_picker.is_some() || (narrow && chat.browsing_rooms) {
                     return;
                 }
                 let Some(draft) = chat.drafts.get_mut(&selected.token.room) else {
@@ -1254,7 +1284,7 @@ impl App {
                 let Some(s) = self
                     .chat
                     .as_mut()
-                    .filter(|chat| !chat.security_page && !(narrow && chat.browsing_rooms))
+                    .filter(|chat| !(narrow && chat.browsing_rooms))
                     .and_then(|chat| chat.selected.as_mut())
                 else {
                     return;
@@ -1273,65 +1303,25 @@ impl App {
                     self.queue(Command::RetrySend(s.token.clone(), item));
                 }
             }
-            Security => {
-                if let Some(chat) = &mut self.chat {
-                    chat.security_page = true;
-                    self.focus(None);
-                    self.security(verification::Command::RefreshDevices);
-                }
-            }
-            Rooms => {
-                if let Some(chat) = &mut self.chat {
-                    chat.security_page = false;
-                    chat.recovery = Secret::default();
-                    let field = if narrow && chat.browsing_rooms {
-                        None
-                    } else {
-                        chat.selected
-                            .as_ref()
-                            .filter(|s| s.entries.is_some())
-                            .map(|s| Field::Compose(s.token.generation))
-                    };
-                    let first = if chat.selected.is_none() && !narrow {
-                        chat.rooms.first().map(|r| r.id.clone())
-                    } else {
-                        None
-                    };
-                    self.notice = None;
-                    self.focus(field);
-                    if let Some(room) = first {
-                        self.open(room);
-                    }
-                }
-            }
-            RefreshDevices => self.security(verification::Command::RefreshDevices),
-            Verify(id) => self.security(verification::Command::Start(id)),
-            Accept(id) => self.security(verification::Command::Accept(id)),
-            Confirm(id) => self.security(verification::Command::Confirm(id)),
-            Cancel(id) => self.security(verification::Command::Cancel(id)),
-            Recover => {
-                let Some(chat) = &mut self.chat else { return };
-                if chat.security_page
-                    && !chat.recovery.is_empty()
-                    && !chat.security_state.borrow().recovering
-                {
-                    if let Ok(permit) = chat.security.try_reserve() {
-                        let room = chat.selected.as_ref().map(|s| s.token.room.clone());
-                        permit.send(verification::Command::Recover(chat.recovery.take(), room));
-                        self.notice = None;
-                    } else {
-                        self.notice = Some("Security tools are busy. Try again.".into());
-                    }
-                }
-            }
-            Login | Restore | Browser | CancelBrowser => (),
+            OpenSettings => self.open_settings(verification::Command::RefreshDevices),
+            CloseSettings | ToggleSendKey | RefreshDevices | Verify(_) | Accept(_) | Confirm(_)
+            | Cancel(_) | Recover | Login | Restore | Browser | CancelBrowser => (),
         }
     }
 
     fn key(&mut self, key: &tern_sdk::keys::Key) -> bool {
-        if let Some(picker) = &mut self.file_picker {
-            let outcome = picker.key(key);
-            self.picker_outcome(outcome);
+        if let Some(settings) = self.chat.as_ref().and_then(|chat| chat.settings.as_ref()) {
+            if key.is("escape") {
+                self.action(Msg::CloseSettings);
+            } else if key.is("tab") || key.is("shift+tab") {
+                self.action(Msg::Focus(Field::Recovery));
+            } else if settings.editing_key {
+                if key.is("enter") {
+                    self.action(Msg::Recover);
+                } else {
+                    return self.input(Field::Recovery, editor::Input::Key(key));
+                }
+            }
             return true;
         }
         if self.viewer().is_some() {
@@ -1371,16 +1361,10 @@ impl App {
             }
             return true;
         }
-        if key.is("alt+a")
-            && let Some(Field::Compose(generation)) = self.focused
-        {
-            self.action(Msg::Attach(generation));
-            return true;
-        }
         if self.completion_key(key) {
             return true;
         }
-        if key.is("alt+r") && self.chat.as_ref().is_some_and(|chat| !chat.security_page) {
+        if key.is("alt+r") && self.chat.is_some() {
             self.action(Msg::OpenRoomPicker);
             return true;
         }
@@ -1403,7 +1387,7 @@ impl App {
             && self
                 .chat
                 .as_ref()
-                .is_some_and(|chat| chat.selected.is_none() && !chat.security_page)
+                .is_some_and(|chat| chat.selected.is_none())
         {
             self.focus(Some(Field::GlobalCommand));
             return true;
@@ -1412,7 +1396,7 @@ impl App {
         if let Some(selected) = self
             .chat
             .as_mut()
-            .filter(|chat| !chat.security_page && !(narrow && chat.browsing_rooms))
+            .filter(|chat| !(narrow && chat.browsing_rooms))
             .and_then(|chat| chat.selected.as_mut())
             && let Some(entries) = &selected.entries
         {
@@ -1489,19 +1473,15 @@ impl App {
                 Some(Field::Username) => self.focus(Some(Field::Password)),
                 Some(Field::Password) => self.action(Msg::Login),
                 Some(Field::Callback) => self.action(Msg::SubmitCallback),
-                Some(Field::Recovery) => self.action(Msg::Recover),
                 Some(Field::GlobalCommand) => self.action(Msg::RunGlobalCommand),
                 Some(
-                    Field::RoomPicker | Field::FilePicker | Field::SlashSecret | Field::SlashPath,
+                    Field::Recovery | Field::RoomPicker | Field::SlashSecret | Field::SlashPath,
                 ) => return false,
                 Some(field @ Field::Compose(_)) => {
                     return self.input(field, editor::Input::Key(key));
                 }
                 None => {
-                    let Some(chat) = self
-                        .chat
-                        .as_ref()
-                        .filter(|chat| !chat.security_page && self.show_room_list(chat))
+                    let Some(chat) = self.chat.as_ref().filter(|chat| self.show_room_list(chat))
                     else {
                         return false;
                     };
@@ -1566,7 +1546,6 @@ fn main() -> Result<()> {
         chat: None,
         login: Login::default(),
         room_picker: None,
-        file_picker: None,
         native_attachments: terminal.caps().has_kind("attachment"),
         completion: Completion::default(),
         slash_dialog: None,
@@ -1623,10 +1602,12 @@ fn main() -> Result<()> {
         if dirty {
             terminal.render(screen, view::build(&app))?;
             if std::mem::take(&mut app.focus_pending) {
-                let field = if app.viewer().is_some() {
+                let field = if let Some(settings) =
+                    app.chat.as_ref().and_then(|chat| chat.settings.as_ref())
+                {
+                    settings.editing_key.then_some(Field::Recovery)
+                } else if app.viewer().is_some() {
                     None
-                } else if app.file_picker.is_some() {
-                    Some(Field::FilePicker)
                 } else if let Some(dialog) = &app.slash_dialog {
                     dialog.field()
                 } else if app.room_picker.is_some() {
@@ -1750,14 +1731,12 @@ mod tests {
                 drafts: HashMap::new(),
                 global_command: Draft::default(),
                 browsing_rooms: false,
-                security_page: false,
+                settings: None,
                 security,
                 security_state,
-                recovery: Secret::default(),
             }),
             login: Login::default(),
             room_picker: None,
-            file_picker: None,
             native_attachments: true,
             completion: Completion::default(),
             slash_dialog: None,
@@ -2097,23 +2076,92 @@ mod tests {
         let dock = view.regions()[1].unwrap();
         assert!(dock.child_nodes().iter().any(|row| {
             row.kind() == "row"
-                && row.child_nodes().iter().any(|node| node.kind() == "editor")
-                && row.child_nodes().iter().any(|node| node.kind() == "button")
+                && matches!(row.child_nodes(), [editor, send]
+                    if editor.kind() == "editor" && send.kind() == "button" && send.props()["text"] == "Send")
         }));
+    }
+
+    #[test]
+    fn chat_settings_overlay_isolates_recovery_input_and_preserves_the_draft() {
+        use tern_sdk::keys::Key;
+        let (mut app, mut rx, token) = chat_fixture();
+        app.key(&Key {
+            text: Some("unfinished".into()),
+            ..Key::named("paste")
+        });
+        app.paste_output(
+            1,
+            paste::Output::Image {
+                filename: "screenshot.png".into(),
+                bytes: b"\x89PNG\r\n\x1a\npicture".to_vec(),
+            },
+            |_| None,
+        );
+        app.action(Msg::OpenSettings);
+        let view = view::build(&app);
+        let dock = view.regions()[1].unwrap().to_json().to_string();
+        assert!(dock.contains("unfinished") && dock.contains("screenshot.png"));
+        let layer = view.regions()[2].unwrap();
+        assert_eq!(layer.child_nodes()[0].props()["modal"], true);
+        app.key(&Key::named("enter"));
+        app.action(Msg::Send(1));
+        app.action(Msg::Focus(Field::Recovery));
+        app.key(&Key {
+            text: Some("private".into()),
+            ..Key::named("paste")
+        });
+        assert!(
+            !app.chat
+                .as_ref()
+                .unwrap()
+                .settings
+                .as_ref()
+                .unwrap()
+                .recovery
+                .is_empty()
+        );
+        assert!(rx.try_recv().is_err());
+        app.key(&Key::named("escape"));
+        assert!(view::build(&app).regions()[2].is_none());
+        assert!(app.focused == Some(Field::Compose(token.generation)));
+        let draft = &app.chat.as_ref().unwrap().drafts[&token.room];
+        assert_eq!(draft.editor.text, "unfinished");
+        assert_eq!(draft.attachments[0].file.filename, "screenshot.png");
+        app.action(Msg::OpenSettings);
+        assert!(
+            app.chat
+                .as_ref()
+                .unwrap()
+                .settings
+                .as_ref()
+                .unwrap()
+                .recovery
+                .is_empty()
+        );
     }
 
     #[test]
     fn chat_send_shortcut_can_be_changed_without_opening_a_room() {
         let (mut app, _rx, _) = chat_fixture();
         app.chat.as_mut().unwrap().selected = None;
-        app.action(Msg::Security);
+        app.action(Msg::OpenSettings);
         let settings = view::build(&app);
-        let main = settings.regions()[0].unwrap().to_json().to_string();
-        assert!(main.contains("Enter sends"));
+        assert!(
+            settings.regions()[2]
+                .unwrap()
+                .to_json()
+                .to_string()
+                .contains("Enter sends")
+        );
         app.action(Msg::ToggleSendKey);
         let settings = view::build(&app);
-        let main = settings.regions()[0].unwrap().to_json().to_string();
-        assert!(main.contains("Ctrl+Enter sends"));
+        assert!(
+            settings.regions()[2]
+                .unwrap()
+                .to_json()
+                .to_string()
+                .contains("Ctrl+Enter sends")
+        );
     }
 
     #[test]
@@ -2395,7 +2443,7 @@ mod tests {
             ),
             |_| unreachable!(),
         );
-        assert!(!app.chat.as_ref().unwrap().security_page);
+        assert!(app.chat.as_ref().unwrap().settings.is_none());
         assert!(matches!(
             app.slash_dialog,
             Some(slash_ui::Dialog::Confirm { .. })
@@ -2479,7 +2527,9 @@ mod tests {
             shift: true,
             ..enter.clone()
         };
+        app.action(Msg::OpenSettings);
         app.action(Msg::ToggleSendKey);
+        app.action(Msg::CloseSettings);
         app.key(&Key {
             text: Some("first".into()),
             ..Key::named("paste")
@@ -2495,7 +2545,9 @@ mod tests {
             matrix::Event::Sent(token.room.clone(), true),
             |_| unreachable!(),
         );
+        app.action(Msg::OpenSettings);
         app.action(Msg::ToggleSendKey);
+        app.action(Msg::CloseSettings);
         app.key(&Key {
             text: Some("second".into()),
             ..Key::named("paste")

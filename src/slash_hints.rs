@@ -1,6 +1,7 @@
 pub fn description(canonical: &str) -> &'static str {
     match canonical {
         "help" => "List slash commands or see usage for one command",
+        "setting" => "Open settings and device verification",
         "quit" => "Close Maternix without signing out",
         "logout" => "End the current Matrix session",
         "clearcache" => "Clear cached room events and exit",
