@@ -2,6 +2,8 @@
 
 A Matrix client in a native [Tern](https://stencil.so/tern) tab. The Luau plugin adds **Open Matrix** to the command palette; the Rust executable uses `tern-sdk` for the interface and `matrix-rust-sdk` for Matrix.
 
+The Matrix logo is a trademark of [The Matrix.org Foundation](https://matrix.org/). Its use does not imply endorsement or affiliation.
+
 ## Install
 
 With Tern 1.0.1 or later, install the executable and plugin directly from GitHub:
