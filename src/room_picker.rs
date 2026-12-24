@@ -95,7 +95,7 @@ impl RoomPicker {
             .on_activate(|item| Msg::PickRoom(item_room_id(item)))
             .children(rooms.iter().filter(|room| self.matches(room)).map(|room| {
                 let id = room.id.as_str();
-                let row = ui::item(room.name.as_str()).key(id);
+                let row = ui::item(room.name.as_str()).key(id).value(room.category());
                 if room.name == id { row } else { row.detail(id) }
             }));
         if let Some(id) = selected {
@@ -222,6 +222,8 @@ mod tests {
         Room {
             id: RoomId::parse(id).unwrap(),
             name: name.into(),
+            direct: false,
+            avatar: None,
         }
     }
 

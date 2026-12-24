@@ -15,12 +15,13 @@ use matrix_sdk::sync::State as SyncState;
 use matrix_sdk::{
     Client, RoomMemberships, RoomState, SessionChange,
     config::SyncSettings,
+    deserialized_responses::TimelineEvent,
     media::{
         MediaFormat, MediaRequestParameters, MediaRetentionPolicy, MediaThumbnailSettings,
         store::IgnoreMediaRetentionPolicy,
     },
     ruma::{
-        MxcUri, OwnedEventId, OwnedMxcUri, OwnedRoomId, UserId,
+        MilliSecondsSinceUnixEpoch, MxcUri, OwnedEventId, OwnedMxcUri, OwnedRoomId, RoomId, UserId,
         api::{client::filter::FilterDefinition, error::ErrorKind},
         events::Mentions,
         events::room::{
@@ -68,6 +69,14 @@ pub(crate) struct Selection {
 pub(crate) struct Room {
     pub id: OwnedRoomId,
     pub name: String,
+    pub direct: bool,
+    pub avatar: Option<OwnedMxcUri>,
+}
+
+impl Room {
+    pub(crate) fn category(&self) -> &'static str {
+        if self.direct { "DM" } else { "Group" }
+    }
 }
 
 pub(crate) type Entries = Vector<Arc<TimelineItem>>;
@@ -121,6 +130,12 @@ pub(crate) enum Command {
         MediaRequestParameters,
         oneshot::Sender<Result<Preview, &'static str>>,
     ),
+    OpenAttachment(
+        Selection,
+        OwnedEventId,
+        oneshot::Sender<Result<crate::slash_messages::Downloaded, String>>,
+    ),
+    ShowAttachment(Selection, crate::slash_messages::Downloaded),
     Send(
         Selection,
         String,
@@ -129,7 +144,14 @@ pub(crate) enum Command {
         Option<Mentions>,
     ),
     EditMessage(Selection, OwnedEventId, String),
+    Redact(Selection, OwnedEventId),
+    RawEvent(
+        OwnedRoomId,
+        OwnedEventId,
+        oneshot::Sender<Result<String, &'static str>>,
+    ),
     Slash(Option<Selection>, Invocation),
+    Read(Selection, OwnedEventId),
     History(Selection),
     RetrySend(Selection, TimelineEventItemId),
     Members(Selection),
@@ -152,16 +174,21 @@ pub(crate) enum Event {
     },
     Connection(Connection),
     Rooms(Arc<Vec<Room>>),
+    RoomAvatar(OwnedMxcUri, Preview, OwnedSemaphorePermit),
+    Notification(OwnedRoomId, crate::notification::Notification),
     Timeline(Selection, Entries),
     Members(Selection, Vec<crate::completion::Member>),
     SlashPermissions(Selection, Option<RoomPermissions>),
     Preview(Selection, PreviewKey, Option<Preview>, OwnedSemaphorePermit),
     OpenFailed(Selection),
+    AttachmentOpenFailed(Selection),
     QueueFailed(OwnedRoomId, bool),
     Sent(OwnedRoomId, bool),
+    Redacted(Selection, Result<(), &'static str>),
     FilesRead(OwnedRoomId, Result<Vec<Attachment>, String>),
     Uploaded(OwnedRoomId, usize),
     Slash(Option<Selection>, Result<Effect, String>),
+    Receipt(Selection, OwnedEventId, bool),
     History(Selection, Result<bool, &'static str>),
     RetryFailed(Selection),
 }
@@ -172,7 +199,7 @@ struct Updates {
     wake: Waker,
     images: bool,
     avatars: bool,
-    media_budget: Arc<Semaphore>,
+    media_budget: Arc<MediaBudget>,
 }
 
 impl Updates {
@@ -199,7 +226,10 @@ pub(crate) fn start(
             wake,
             images,
             avatars,
-            media_budget: Arc::new(Semaphore::new(PREVIEW_CONCURRENCY)),
+            media_budget: Arc::new(MediaBudget {
+                permits: Arc::new(Semaphore::new(PREVIEW_CONCURRENCY)),
+                avatars: Default::default(),
+            }),
         },
     ));
     (commands, events)
@@ -424,8 +454,9 @@ async fn connected(
         let _ = client.media().set_media_retention_policy(policy).await;
     }
     let mut connection = Connection::Syncing;
-    let mut previous_rooms = None;
-    update_rooms(&client, &mut previous_rooms, updates).await;
+    let mut notifications = crate::notification::Notifications::default();
+    let mut room_list = RoomList::default();
+    update_rooms(&client, &mut room_list, updates).await;
 
     let filter = FilterDefinition::with_lazy_loading();
     let stream = client
@@ -440,6 +471,11 @@ async fn connected(
             change = session_changes.recv() => {
                 if let Ok(SessionChange::UnknownToken(data)) = change {
                     return Disconnect::Expired { soft: data.soft_logout };
+                }
+            }
+            preview = room_list.avatars.next(&client, updates), if !room_list.avatars.pending.is_empty() => {
+                if let Some(event) = preview {
+                    updates.post(event);
                 }
             }
             failure = send_failures.recv() => {
@@ -474,9 +510,15 @@ async fn connected(
                                 }
                             }
                         }
-                        if connection != Connection::Online || !sync.rooms.joined.is_empty() || !sync.rooms.left.is_empty() {
-                            update_rooms(&client, &mut previous_rooms, updates).await;
+                        if room_list.changed(&sync) || connection != Connection::Online {
+                            update_rooms(&client, &mut room_list, updates).await;
                         }
+                        notifications.receive(
+                            &sync,
+                            &own_user,
+                            |id| client.get_room(id).and_then(|room| RoomPermissions::cached_encryption(&room)),
+                            |id, message| updates.post(Event::Notification(id.to_owned(), message)),
+                        );
                         Connection::Online
                     }
                     Err(error) => match error.client_api_error_kind() {
@@ -496,7 +538,9 @@ async fn connected(
                         updates.post(Event::OpenFailed(selection));
                         continue;
                     };
-                    let mut builder = room.timeline_builder();
+                    let mut builder = room.timeline_builder().track_read_marker_and_receipts(
+                        matrix_sdk_ui::timeline::TimelineReadReceiptTracking::MessageLikeEvents,
+                    );
                     if let Some(target) = target {
                         builder = builder.with_focus(TimelineFocus::Event {
                             target,
@@ -515,6 +559,53 @@ async fn connected(
                     updates.post(Event::SlashPermissions(selection.clone(), RoomPermissions::from_room(&room).await));
                     let permissions_encryption = RoomPermissions::cached_encryption(&room);
                     active = Some(Active { selection, timeline, watcher, permissions_encryption });
+                }
+                Some(Command::RawEvent(room, event, mut reply)) => {
+                    let client = client.clone();
+                    let wake = updates.wake.clone();
+                    work.spawn(async move {
+                        tokio::select! {
+                            _ = reply.closed() => (),
+                            result = crate::raw_event::fetch(&client, &room, &event) => {
+                                if reply.send(result).is_ok() {
+                                    wake.wake();
+                                }
+                            }
+                        }
+                    });
+                }
+                Some(Command::OpenAttachment(selection, event, mut reply)) => {
+                    let timeline = active.as_ref().filter(|a| a.selection == selection).map(|a| a.timeline.clone());
+                    let client = client.clone();
+                    let wake = updates.wake.clone();
+                    work.spawn(async move {
+                        let result = match timeline {
+                            Some(timeline) if timeline.room().state() == RoomState::Joined => {
+                                tokio::select! {
+                                    biased;
+                                    _ = reply.closed() => return,
+                                    result = crate::slash_messages::download_for_open(&client, &timeline, &event) =>
+                                        result.map_err(|error| error.to_string()),
+                                }
+                            }
+                            _ => Err("The room timeline is no longer open.".into()),
+                        };
+                        if reply.send(result).is_ok() {
+                            wake.wake();
+                        }
+                    });
+                }
+                Some(Command::ShowAttachment(selection, file)) => {
+                    if active.as_ref().is_some_and(|a| a.selection == selection) {
+                        let updates = updates.clone();
+                        work.spawn(async move {
+                            let tern = std::env::var_os("TERN_EXE").filter(|path| !path.is_empty())
+                                .unwrap_or_else(|| "tern".into());
+                            if file.open_in_tern(std::path::Path::new(&tern)).await.is_err() {
+                                updates.post(Event::AttachmentOpenFailed(selection));
+                            }
+                        });
+                    }
                 }
                 Some(Command::Original(request, mut reply)) => {
                     let client = client.clone();
@@ -597,6 +688,17 @@ async fn connected(
                         updates.post(Event::Sent(selection.room, ok));
                     });
                 }
+                Some(Command::Redact(selection, event)) => {
+                    let Some(active) = active.as_ref().filter(|a| a.selection == selection) else {
+                        continue;
+                    };
+                    let timeline = active.timeline.clone();
+                    let updates = updates.clone();
+                    work.spawn(async move {
+                        let result = redact_message(&timeline, &event).await;
+                        updates.post(Event::Redacted(selection, result));
+                    });
+                }
                 Some(Command::EditMessage(selection, event, body)) => {
                     let timeline = active.as_ref().filter(|a| a.selection == selection).map(|a| a.timeline.clone());
                     let updates = updates.clone();
@@ -641,6 +743,18 @@ async fn connected(
                         (selection, result)
                     });
                 }
+                Some(Command::Read(selection, event)) => {
+                    if let Some(active) = active.as_ref().filter(|a| a.selection == selection) {
+                        let timeline = active.timeline.clone();
+                        let updates = updates.clone();
+                        work.spawn(async move {
+                            use ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+                            // Pin the receipt to what was rendered, not a newer sync arriving in flight.
+                            let success = timeline.send_single_receipt(ReceiptType::Read, event.clone()).await.is_ok();
+                            updates.post(Event::Receipt(selection, event, success));
+                        });
+                    }
+                }
                 Some(Command::History(selection)) => {
                     if let Some(active) = active.as_ref().filter(|a| a.selection == selection) {
                         let timeline = active.timeline.clone();
@@ -670,7 +784,7 @@ async fn connected(
                     return Disconnect::SignedOut;
                 }
                 if matches!(result, Ok(Effect::Open { .. })) {
-                    update_rooms(&client, &mut previous_rooms, updates).await;
+                    update_rooms(&client, &mut room_list, updates).await;
                 }
                 updates.post(Event::Slash(selection, result));
             }
@@ -714,16 +828,34 @@ fn affects_slash_permissions(
             .any(|event| relevant(event.raw(), own_user))
 }
 
+async fn redact_message(timeline: &Timeline, event: &ruma::EventId) -> Result<(), &'static str> {
+    let room = timeline.room();
+    let permissions = RoomPermissions::from_room(room).await;
+    let item = timeline
+        .item_by_event_id(event)
+        .await
+        .ok_or("The message is no longer available.")?;
+    if !crate::message_action::MessageAction::Delete.allowed(&item, permissions.as_ref()) {
+        return Err("This message can no longer be deleted.");
+    }
+    room.redact(event, None, None)
+        .await
+        .map(|_| ())
+        .map_err(|_| "Could not delete the message.")
+}
+
 async fn edit_message(
     timeline: &Timeline,
     event: OwnedEventId,
     body: String,
 ) -> anyhow::Result<()> {
-    let items = timeline.items().await;
-    let item = items
-        .iter()
-        .filter_map(|item| item.as_event())
-        .find(|item| item.event_id() == Some(&*event) && item.is_editable())
+    let permissions = RoomPermissions::from_room(timeline.room()).await;
+    let item = timeline
+        .item_by_event_id(&event)
+        .await
+        .filter(|item| {
+            crate::message_action::MessageAction::Edit.allowed(item, permissions.as_ref())
+        })
         .context("The message is no longer editable")?;
     let message = item
         .content()
@@ -740,24 +872,268 @@ async fn edit_message(
     Ok(())
 }
 
-async fn update_rooms(client: &Client, previous: &mut Option<Arc<Vec<Room>>>, updates: &Updates) {
+fn message_timestamp(event: &TimelineEvent) -> Option<MilliSecondsSinceUnixEpoch> {
+    // Read routing fields only: the body and ciphertext can be large.
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        #[serde(borrow)]
+        content: Content<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Content<'a> {
+        msgtype: Option<&'a str>,
+        #[serde(rename = "m.relates_to", borrow)]
+        relation: Option<Relation<'a>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Relation<'a> {
+        rel_type: Option<&'a str>,
+    }
+
+    let Envelope { kind, content } = serde_json::from_str(event.raw().json().get()).ok()?;
+    if !matches!(kind, "m.room.message" | "m.room.encrypted" | "m.sticker")
+        || (kind == "m.room.message"
+            && matches!(content.msgtype, None | Some("m.key.verification.request")))
+        || matches!(
+            content.relation.and_then(|rel| rel.rel_type),
+            Some("m.replace" | "m.annotation")
+        )
+    {
+        return None;
+    }
+    event.timestamp()
+}
+
+#[derive(Default)]
+struct RoomList {
+    previous: Option<Arc<Vec<Room>>>,
+    latest: HashMap<OwnedRoomId, MilliSecondsSinceUnixEpoch>,
+    direct_avatars: HashMap<OwnedRoomId, Option<OwnedMxcUri>>,
+    avatars: RoomAvatars,
+}
+
+impl RoomList {
+    fn record(&mut self, id: &RoomId, events: &[TimelineEvent]) {
+        if let Some(time) = events.iter().filter_map(message_timestamp).max() {
+            if let Some(previous) = self.latest.get_mut(id) {
+                *previous = (*previous).max(time);
+            } else {
+                self.latest.insert(id.to_owned(), time);
+            }
+        }
+    }
+
+    fn sort(&self, rooms: &mut [Room]) {
+        rooms.sort_unstable_by(|a, b| {
+            self.latest
+                .get(&b.id)
+                .cmp(&self.latest.get(&a.id))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    fn changed(&mut self, sync: &matrix_sdk::sync::SyncResponse) -> bool {
+        let direct_changed = sync
+            .account_data
+            .iter()
+            .any(|event| matches!(event.get_field::<&str>("type"), Ok(Some("m.direct"))));
+        if direct_changed {
+            self.direct_avatars.clear();
+        }
+
+        // Avoid an SDK member-store query per DM on every message or receipt.
+        for id in sync
+            .rooms
+            .left
+            .keys()
+            .chain(sync.rooms.invited.keys())
+            .chain(sync.rooms.knocked.keys())
+        {
+            self.direct_avatars.remove(id);
+            self.latest.remove(id);
+        }
+        for (id, update) in &sync.rooms.joined {
+            self.record(id, &update.timeline.events);
+            if !self.direct_avatars.contains_key(id) {
+                continue;
+            }
+            let (SyncState::Before(state) | SyncState::After(state)) = &update.state;
+            if !state.is_empty()
+                || update.timeline.limited
+                || update
+                    .avatar_changes
+                    .as_ref()
+                    .is_some_and(|changes| !changes.is_empty())
+                || update.timeline.events.iter().any(|event| {
+                    matches!(
+                        event.raw().get_field::<&str>("type"),
+                        Ok(Some("m.room.member" | "m.room.redaction"))
+                    )
+                })
+            {
+                self.direct_avatars.remove(id);
+            }
+        }
+        direct_changed || !sync.rooms.is_empty()
+    }
+
+    async fn partner_avatar(&mut self, room: &matrix_sdk::Room) -> Option<OwnedMxcUri> {
+        if let Some(avatar) = self.direct_avatars.get(room.room_id()) {
+            return avatar.clone();
+        }
+        let partner = room.direct_targets().into_iter().next()?.into_user_id()?;
+        let avatar = room
+            .get_member_no_sync(&partner)
+            .await
+            .ok()?
+            .filter(|member| {
+                !member.is_account_user() && RoomMemberships::ACTIVE.matches(member.membership())
+            })
+            .and_then(|member| member.avatar_url().map(ToOwned::to_owned));
+        self.direct_avatars
+            .insert(room.room_id().to_owned(), avatar.clone());
+        avatar
+    }
+}
+
+async fn update_rooms(client: &Client, list: &mut RoomList, updates: &Updates) {
     let mut rooms = Vec::new();
     for room in client.joined_rooms().into_iter().filter(|r| !r.is_space()) {
+        // Restored sessions resume /sync from a token. Quiet rooms may not
+        // appear in the next batch, so seed their order from the local cache.
+        if list.previous.is_none()
+            && let Some(cache) = client.event_cache()
+            && let Ok((cached, _)) = cache.room(room.room_id()).await
+            && let Ok(events) = cached.events().await
+        {
+            list.record(room.room_id(), &events);
+        }
         let name = match room.cached_display_name() {
             Some(name) => Some(name),
             None => room.display_name().await.ok(),
         };
+        let targets = room.direct_targets_length();
+        let mut avatar = room.avatar_url();
+        if updates.avatars && avatar.is_none() && targets == 1 {
+            avatar = list.partner_avatar(&room).await;
+        }
         rooms.push(Room {
             id: room.room_id().to_owned(),
             name: name.map_or_else(|| room.room_id().to_string(), |name| name.to_string()),
+            direct: targets > 0,
+            avatar,
         });
     }
-    rooms.sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    if previous.as_deref() != Some(&rooms) {
+    list.sort(&mut rooms);
+    if list.previous.as_deref() != Some(&rooms) {
+        if updates.avatars {
+            list.avatars
+                .update(rooms.iter().filter_map(|room| room.avatar.as_ref()));
+        }
         let rooms = Arc::new(rooms);
-        *previous = Some(rooms.clone());
+        list.previous = Some(rooms.clone());
         updates.post(Event::Rooms(rooms));
     }
+}
+
+type PreviewResult = (PreviewKey, Option<Preview>, OwnedSemaphorePermit);
+
+#[derive(Default)]
+struct RoomAvatars {
+    known: HashSet<OwnedMxcUri>,
+    pending: VecDeque<OwnedMxcUri>,
+    download: Option<futures_util::future::BoxFuture<'static, PreviewResult>>,
+}
+
+impl RoomAvatars {
+    fn update<'a>(&mut self, avatars: impl IntoIterator<Item = &'a OwnedMxcUri>) {
+        let mut known = HashSet::new();
+        for uri in avatars {
+            if known.insert(uri.clone()) && !self.known.contains(uri) {
+                self.pending.push_back(uri.clone());
+            }
+        }
+        // The active future belongs to the front URI. Dropping it cancels a
+        // removed avatar immediately, including a wait on the media budget.
+        if self.pending.front().is_some_and(|uri| !known.contains(uri)) {
+            self.download = None;
+        }
+        self.pending.retain(|uri| known.contains(uri));
+        self.known = known;
+    }
+
+    // One background transfer leaves budget for the active timeline. Keep
+    // the future across select! iterations, but never across a logout.
+    async fn next(&mut self, client: &Client, updates: &Updates) -> Option<Event> {
+        let uri = self.pending.front()?;
+        let download = self.download.get_or_insert_with(|| {
+            Box::pin(limited_preview(
+                client.clone(),
+                updates.media_budget.clone(),
+                PreviewKey::Avatar(uri.clone()),
+                avatar_requests(uri),
+            ))
+        });
+        let (_, preview, permit) = download.await;
+        self.download = None;
+        let uri = self.pending.pop_front()?;
+        Some(Event::RoomAvatar(uri, preview?, permit))
+    }
+}
+
+struct MediaBudget {
+    permits: Arc<Semaphore>,
+    avatars: std::sync::Mutex<HashMap<OwnedMxcUri, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl MediaBudget {
+    // A DM partner's photo can also be requested by the timeline. Let
+    // concurrent readers of the same URI see the first one's cache write.
+    fn avatar_lock(&self, uri: &MxcUri) -> Arc<tokio::sync::Mutex<()>> {
+        let mut active = self.avatars.lock().expect("avatar locks poisoned");
+        active.retain(|_, lock| Arc::strong_count(lock) > 1);
+        active.entry(uri.to_owned()).or_default().clone()
+    }
+}
+
+async fn limited_preview(
+    client: Client,
+    budget: Arc<MediaBudget>,
+    key: PreviewKey,
+    requests: [Option<MediaRequestParameters>; 2],
+) -> PreviewResult {
+    let _avatar = match &key {
+        PreviewKey::Avatar(uri) => Some(budget.avatar_lock(uri).lock_owned().await),
+        PreviewKey::Image(..) => None,
+    };
+    // Keep the permit in the event until Tern consumes or discards it.
+    let permit = budget
+        .permits
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("media budget is never closed");
+    let preview = timeout(
+        Duration::from_secs(20),
+        fetch_preview(&client, requests, &key),
+    )
+    .await
+    .ok()
+    .flatten();
+    (key, preview, permit)
+}
+
+fn avatar_requests(uri: &MxcUri) -> [Option<MediaRequestParameters>; 2] {
+    [
+        Some(thumbnail(uri.to_owned(), 96)),
+        Some(MediaRequestParameters {
+            source: MediaSource::Plain(uri.to_owned()),
+            format: MediaFormat::File,
+        }),
+    ]
 }
 
 async fn watch_timeline(
@@ -802,13 +1178,7 @@ async fn watch_timeline(
                                 avatars.insert(uri.to_owned());
                                 pending.push_back((
                                     PreviewKey::Avatar(uri.to_owned()),
-                                    [
-                                        Some(thumbnail(uri.to_owned(), 96)),
-                                        Some(MediaRequestParameters {
-                                            source: MediaSource::Plain(uri.to_owned()),
-                                            format: MediaFormat::File,
-                                        }),
-                                    ],
+                                    avatar_requests(uri),
                                 ));
                             }
                         } else if !fetched_members
@@ -829,23 +1199,12 @@ async fn watch_timeline(
             let Some((key, requests)) = pending.pop_front() else {
                 break;
             };
-            let client = client.clone();
-            let budget = updates.media_budget.clone();
-            work.spawn(async move {
-                // Keep the permit in the event until Tern consumes or discards it.
-                let permit = budget
-                    .acquire_owned()
-                    .await
-                    .expect("media budget is never closed");
-                let preview = timeout(
-                    Duration::from_secs(20),
-                    fetch_preview(&client, requests, &key),
-                )
-                .await
-                .ok()
-                .flatten();
-                (key, preview, permit)
-            });
+            work.spawn(limited_preview(
+                client.clone(),
+                updates.media_budget.clone(),
+                key,
+                requests,
+            ));
         }
         tokio::select! {
             diffs = stream.next() => {
@@ -1095,6 +1454,175 @@ pub(crate) fn entry(item: &TimelineItem) -> Option<Entry<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_room_order_tracks_message_times_across_incremental_syncs() {
+        use matrix_sdk::{deserialized_responses::TimelineEvent, ruma::owned_room_id};
+        use serde_json::json;
+
+        let room = |id: OwnedRoomId, name: &str| Room {
+            id,
+            name: name.into(),
+            direct: false,
+            avatar: None,
+        };
+        let a = owned_room_id!("!a:test");
+        let z = owned_room_id!("!z:test");
+        let empty = owned_room_id!("!empty:test");
+        let mut rooms = [
+            room(a.clone(), "Alpha"),
+            room(empty, "A room without messages"),
+            room(z.clone(), "Zulu"),
+        ];
+        let event = |kind: &str, ts: u64, content: serde_json::Value| {
+            TimelineEvent::from_plaintext(
+                Raw::from_json_string(
+                    json!({
+                        "type":kind, "event_id":format!("${ts}"), "origin_server_ts":ts,
+                        "sender":"@me:test", "content":content,
+                    })
+                    .to_string(),
+                )
+                .unwrap(),
+            )
+        };
+        let message = |ts| {
+            event(
+                "m.room.message",
+                ts,
+                json!({"msgtype":"m.text","body":"hi"}),
+            )
+        };
+        let mut list = RoomList::default();
+        let mut sync = matrix_sdk::sync::SyncResponse::default();
+        sync.rooms
+            .joined
+            .entry(a.clone())
+            .or_default()
+            .timeline
+            .events = vec![message(20)];
+        sync.rooms
+            .joined
+            .entry(z.clone())
+            .or_default()
+            .timeline
+            .events = vec![message(30), message(10)];
+        sync.account_data
+            .push(Raw::from_json_string(r#"{"type":"m.direct","content":{}}"#.into()).unwrap());
+        list.changed(&sync);
+        list.sort(&mut rooms);
+        assert_eq!(rooms[0].id, z);
+        assert_eq!(rooms[1].id, a);
+
+        let mut sync = matrix_sdk::sync::SyncResponse::default();
+        sync.rooms
+            .joined
+            .entry(a.clone())
+            .or_default()
+            .timeline
+            .events = vec![
+            event("m.room.name", 40, json!({"name":"Renamed"})),
+            event("m.reaction", 50, json!({})),
+            event(
+                "m.room.message",
+                60,
+                json!({"msgtype":"m.text","body":"* edit","m.relates_to":{"rel_type":"m.replace","event_id":"$20"}}),
+            ),
+        ];
+        list.changed(&sync);
+        list.sort(&mut rooms);
+        assert_eq!(rooms[0].id, z);
+
+        sync.rooms.joined.get_mut(&a).unwrap().timeline.events = vec![event(
+            "m.room.encrypted",
+            70,
+            json!({"algorithm":"m.megolm.v1.aes-sha2","ciphertext":"cipher","session_id":"session","sender_key":"key","device_id":"device"}),
+        )];
+        list.changed(&sync);
+        list.sort(&mut rooms);
+        assert_eq!(rooms[0].id, a);
+        sync.rooms.joined.get_mut(&a).unwrap().timeline.events = vec![message(15)];
+        sync.rooms
+            .joined
+            .entry(z.clone())
+            .or_default()
+            .timeline
+            .events = vec![message(70)];
+        list.changed(&sync);
+        list.sort(&mut rooms);
+        assert_eq!(rooms[0].id, a);
+        sync.rooms.joined.get_mut(&z).unwrap().timeline.events = vec![message(80)];
+        list.changed(&sync);
+        list.sort(&mut rooms);
+        assert_eq!(rooms[0].id, z);
+    }
+
+    #[test]
+    fn chat_room_refresh_tracks_direct_account_data_even_without_room_events() {
+        let mut sync = matrix_sdk::sync::SyncResponse::default();
+        sync.account_data
+            .push(Raw::from_json_string(r#"{"type":"m.push_rules","content":{}}"#.into()).unwrap());
+        let mut rooms = RoomList::default();
+        assert!(!rooms.changed(&sync));
+        sync.account_data
+            .push(Raw::from_json_string(r#"{"type":"m.direct","content":{}}"#.into()).unwrap());
+        assert!(rooms.changed(&sync));
+    }
+
+    #[test]
+    fn chat_dm_profile_changes_invalidate_only_the_affected_cached_partner() {
+        use matrix_sdk::{deserialized_responses::TimelineEvent, ruma::room_id};
+
+        let first = room_id!("!first:example.org");
+        let second = room_id!("!second:example.org");
+        let mut rooms = RoomList::default();
+        rooms
+            .direct_avatars
+            .insert(first.to_owned(), Some("mxc://example.org/first".into()));
+        rooms
+            .direct_avatars
+            .insert(second.to_owned(), Some("mxc://example.org/second".into()));
+        let mut sync = matrix_sdk::sync::SyncResponse::default();
+        let update = sync.rooms.joined.entry(first.to_owned()).or_default();
+        update.timeline.events.push(TimelineEvent::from_plaintext(
+            Raw::from_json_string(r#"{"type":"m.room.member","state_key":"@partner:example.org","content":{"membership":"leave"}}"#.into()).unwrap(),
+        ));
+        rooms.changed(&sync);
+        assert!(!rooms.direct_avatars.contains_key(first));
+        assert!(rooms.direct_avatars.contains_key(second));
+
+        // A direct target can change even with no membership events.
+        sync.rooms.joined.clear();
+        sync.account_data.push(
+            Raw::from_json_string(
+                r#"{"type":"m.direct","content":{"@new:example.org":["!second:example.org"]}}"#
+                    .into(),
+            )
+            .unwrap(),
+        );
+        rooms.changed(&sync);
+        assert!(!rooms.direct_avatars.contains_key(second));
+    }
+
+    #[test]
+    fn chat_room_avatars_deduplicate_and_drop_obsolete_requests_on_resync() {
+        let shared: OwnedMxcUri = "mxc://example.org/shared".into();
+        let old: OwnedMxcUri = "mxc://example.org/old".into();
+        let new: OwnedMxcUri = "mxc://example.org/new".into();
+        let mut downloads = RoomAvatars::default();
+        downloads.update([&shared, &old, &shared]);
+        assert_eq!(downloads.pending.pop_front(), Some(shared.clone()));
+        downloads.update([&new, &shared, &new]);
+        assert_eq!(downloads.pending.pop_front(), Some(new.clone()));
+        assert!(downloads.pending.is_empty());
+
+        // If an avatar disappears from every room, the UI drops its blob.
+        // Using that URI again must re-publish it from the media cache.
+        downloads.update([&new]);
+        downloads.update([&shared, &new]);
+        assert_eq!(downloads.pending.pop_front(), Some(shared));
+        assert!(downloads.pending.is_empty());
+    }
 
     #[test]
     fn chat_permission_refresh_tracks_state_and_timeline_power_changes() {

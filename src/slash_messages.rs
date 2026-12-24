@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use matrix_sdk::{
-    RoomState,
+    Client, RoomState,
     media::{MediaFormat, MediaRequestParameters},
     ruma::{
         EventId, OwnedEventId, OwnedRoomId, RoomId,
@@ -17,7 +17,7 @@ use matrix_sdk::{
         },
     },
 };
-use matrix_sdk_ui::timeline::{AttachmentConfig, EventTimelineItem};
+use matrix_sdk_ui::timeline::{AttachmentConfig, EventTimelineItem, Timeline};
 use ruma_html::{HtmlSanitizerMode, RemoveReplyFallback, sanitize_html};
 use serde_json::{Map, value::RawValue};
 use unicode_segmentation::UnicodeSegmentation;
@@ -81,7 +81,7 @@ pub(crate) const SPECS: &[Spec] = &[
     ),
     spec("upload", "/upload <path>", false),
     spec("download", "/download [path]", false),
-    spec("open", "/open [path] (PNG, JPEG, GIF, WebP)", true),
+    spec("open", "/open", false),
     spec("copy", "/copy [clipboard]", false),
 ];
 
@@ -153,7 +153,22 @@ pub(crate) async fn run(cx: &Context<'_>, name: &str, args: &str) -> Result<Effe
         }
         "send" | "setstate" | "msend" | "msetstate" => send_raw(cx, name, args).await,
         "upload" => upload(cx, args).await,
-        "download" | "open" => download(cx, name == "open", args).await,
+        "open" => {
+            ensure!(
+                args.trim().is_empty(),
+                "Use /open for a temporary copy or /download [path] to save the file."
+            );
+            Ok(Effect::File(
+                download_for_open(cx.client, cx.chat()?, target(cx)?).await?,
+            ))
+        }
+        "download" => {
+            let path = download(cx.client, cx.chat()?, target(cx)?, args).await?;
+            Ok(Effect::Done(format!(
+                "Saved attachment to {}.",
+                path.display()
+            )))
+        }
         "copy" => {
             ensure!(
                 matches!(args.trim(), "" | "clipboard"),
@@ -435,8 +450,71 @@ async fn upload(cx: &Context<'_>, args: &str) -> Result<Effect> {
     Ok(Effect::Sent)
 }
 
-async fn download(cx: &Context<'_>, open: bool, args: &str) -> Result<Effect> {
-    let item = selected_item(cx).await?;
+pub(crate) struct Downloaded {
+    path: PathBuf,
+    _directory: tempfile::TempDir,
+}
+
+impl Downloaded {
+    fn temporary(name: &str, bytes: &[u8]) -> Result<Self> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let directory = tempfile::Builder::new()
+            .prefix("maternix-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let path = std::path::absolute(directory.path())?.join(safe_filename(name));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?
+            .write_all(bytes)?;
+        Ok(Self {
+            path,
+            _directory: directory,
+        })
+    }
+
+    pub(crate) async fn open_in_tern(self, executable: &Path) -> Result<()> {
+        // Keep the private directory alive until Tern closes this file block.
+        // The path is a single absolute argument, never a shell command.
+        let output = tokio::process::Command::new(executable)
+            .args(["open", "--wait", "--json"])
+            .arg(&self.path)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        // Tern also exits nonzero when the user discards edits on close.
+        ensure!(
+            output.status.success()
+                || serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                    .is_ok_and(|v| v["discarded"] == true),
+            "Tern could not open the attachment."
+        );
+        Ok(())
+    }
+}
+
+pub(crate) async fn download_for_open(
+    client: &Client,
+    timeline: &Timeline,
+    event: &EventId,
+) -> Result<Downloaded> {
+    let (name, bytes) = fetch_attachment(client, timeline, event).await?;
+    tokio::task::spawn_blocking(move || Downloaded::temporary(&name, &bytes)).await?
+}
+
+async fn fetch_attachment(
+    client: &Client,
+    timeline: &Timeline,
+    event: &EventId,
+) -> Result<(String, Vec<u8>)> {
+    let item = timeline
+        .item_by_event_id(event)
+        .await
+        .context("The selected message is no longer in the timeline.")?;
     let message = item
         .content()
         .as_message()
@@ -454,24 +532,9 @@ async fn download(cx: &Context<'_>, open: bool, args: &str) -> Result<Effect> {
         source: source.clone(),
         format: MediaFormat::File,
     };
-    let filename = safe_filename(filename);
-    let path = if args.trim().is_empty() {
-        let directory = dirs::download_dir()
-            .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
-            .context("No download directory found; provide a destination path.")?;
-        directory.join(filename)
-    } else {
-        let path = local_path(args)?;
-        if path.is_dir() {
-            path.join(filename)
-        } else {
-            path
-        }
-    };
-    let path = std::path::absolute(path)?;
     let bytes = match tokio::time::timeout(
         ATTACHMENT_DOWNLOAD_TIMEOUT,
-        preview::download_bounded(cx.client, &request, attachments::MAX_BYTES),
+        preview::download_bounded(client, &request, attachments::MAX_BYTES),
     )
     .await
     {
@@ -488,25 +551,49 @@ async fn download(cx: &Context<'_>, open: bool, args: &str) -> Result<Effect> {
         }
         Err(_) => bail!("The attachment download timed out."),
     };
-    if open {
-        ensure!(
-            can_open(&path, &bytes),
-            "Only PNG, JPEG, GIF and WebP files with matching extensions can be opened. Use /download to save other files."
-        );
-    }
-    let path = tokio::task::spawn_blocking(move || {
-        save_new_file(&path, &bytes)?;
-        Ok::<_, anyhow::Error>(path)
-    })
-    .await??;
-    if open {
-        Ok(Effect::File(path))
+    Ok((filename.to_owned(), bytes))
+}
+
+async fn download(
+    client: &Client,
+    timeline: &Timeline,
+    event: &EventId,
+    args: &str,
+) -> Result<PathBuf> {
+    let default_dir = args.trim().is_empty();
+    let destination = if default_dir {
+        dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+            .context("No download directory found; provide a destination path.")?
     } else {
-        Ok(Effect::Done(format!(
-            "Saved attachment to {}.",
-            path.display()
-        )))
-    }
+        local_path(args)?
+    };
+    let (name, bytes) = fetch_attachment(client, timeline, event).await?;
+    let path = std::path::absolute(if default_dir || destination.is_dir() {
+        destination.join(safe_filename(&name))
+    } else {
+        destination
+    })?;
+    // Dropping this future cancels the request, but spawn_blocking cannot be
+    // aborted mid-write. Check the receiver before publishing the temp file.
+    let (cancelled, _guard) = tokio::sync::oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        if default_dir && let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Could not create the download directory {}.",
+                    parent.display()
+                )
+            })?;
+        }
+        save_new_file(&path, &bytes, || cancelled.is_closed())
+    })
+    .await?
+}
+
+pub(crate) fn attachment_name(item: &EventTimelineItem) -> Option<&str> {
+    let (_, name) = media_source(item.content().as_message()?.msgtype())?;
+    Some(name)
 }
 
 fn media_source(message: &MessageType) -> Option<(&MediaSource, &str)> {
@@ -539,9 +626,10 @@ fn local_path(args: &str) -> Result<PathBuf> {
     })
 }
 
-fn safe_filename(name: &str) -> &str {
+pub(crate) fn safe_filename(name: &str) -> &str {
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
     if name.is_empty()
+        || name.len() > 240
         || name.starts_with('.')
         || name.chars().any(|c| {
             c == ':'
@@ -555,26 +643,16 @@ fn safe_filename(name: &str) -> &str {
     }
 }
 
-fn save_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    (|| -> Result<()> {
+fn save_new_file(path: &Path, bytes: &[u8], cancelled: impl Fn() -> bool) -> Result<PathBuf> {
+    (|| -> Result<PathBuf> {
         let parent = path.parent().context("Specify a file to save to.")?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         temp.write_all(bytes)?;
+        ensure!(!cancelled(), "Download cancelled.");
         temp.persist_noclobber(path)?;
-        Ok(())
+        Ok(path.to_owned())
     })()
     .with_context(|| format!("Could not save attachment to {}.", path.display()))
-}
-
-fn can_open(path: &Path, bytes: &[u8]) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    crate::matrix::raster_mime(bytes).is_some_and(|mime| {
-        ext.eq_ignore_ascii_case(&mime["image/".len()..])
-            || (mime == "image/jpeg" && ext.eq_ignore_ascii_case("jpg"))
-    })
 }
 
 #[cfg(test)]
@@ -694,15 +772,98 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("existing.png");
         std::fs::write(&target, b"keep").unwrap();
-        assert!(save_new_file(&target, b"replace").is_err());
+        assert!(save_new_file(&target, b"replace", || false).is_err());
         assert_eq!(std::fs::read(target).unwrap(), b"keep");
     }
 
     #[test]
-    fn chat_open_only_accepts_raster_media_matching_the_destination_extension() {
-        let png = b"\x89PNG\r\n\x1a\nmore";
-        assert!(can_open(Path::new("photo.png"), png));
-        assert!(!can_open(Path::new("photo.desktop"), png));
-        assert!(!can_open(Path::new("photo.png"), b"#!/bin/sh\necho bogus"));
+    fn chat_open_uses_unique_private_temporary_directories_and_preserves_names() {
+        use std::os::unix::fs::PermissionsExt;
+        let name = "My #1; $(date).rs";
+        let first = Downloaded::temporary(name, b"one").unwrap();
+        let second = Downloaded::temporary(name, b"two").unwrap();
+        let path = first.path.clone();
+        assert_eq!(path.file_name().unwrap(), name);
+        assert_ne!(path, second.path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o177, 0);
+        assert_eq!(
+            path.parent()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+        drop(first);
+        assert!(!path.parent().unwrap().exists());
+        assert_eq!(std::fs::read(&second.path).unwrap(), b"two");
+    }
+
+    #[tokio::test]
+    async fn chat_failed_pane_launch_removes_the_temporary_copy() {
+        let file = Downloaded::temporary("notes.txt", b"private").unwrap();
+        let path = file.path.clone();
+        let missing = path.with_file_name("missing-tern");
+        assert!(file.open_in_tern(&missing).await.is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn chat_open_hands_off_to_tern_without_an_extra_link_or_losing_the_draft() {
+        use crate::{Command, slash_ui::Dialog, tests::chat_fixture};
+        let (mut app, mut commands, origin) = chat_fixture();
+        app.chat
+            .as_mut()
+            .unwrap()
+            .drafts
+            .entry(origin.room.clone())
+            .or_default()
+            .editor
+            .text = "draft".into();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.slash_dialog = Some(Dialog::Downloading {
+            origin: origin.clone(),
+            rx,
+        });
+        let file = Downloaded::temporary("example.json", b"{}").unwrap();
+        let path = file.path.clone();
+        assert!(tx.send(Ok(file)).is_ok());
+        assert!(app.update_attachment());
+        assert!(app.slash_dialog.is_none());
+        let Command::ShowAttachment(selection, file) = commands.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(selection, origin);
+        assert_eq!(file.path, path);
+        assert_eq!(
+            app.chat.as_ref().unwrap().drafts[&origin.room].editor.text,
+            "draft"
+        );
+    }
+
+    #[test]
+    fn chat_cancelled_download_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(save_new_file(&dir.path().join("notes.txt"), b"secret", || true).is_err());
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn chat_attachment_targets_original_media_not_a_caption_or_thumbnail() {
+        for kind in ["m.file", "m.audio", "m.video", "m.image"] {
+            let content: RoomMessageEventContent = serde_json::from_value(json!({
+                "msgtype": kind, "body": "caption", "filename": "original.pdf",
+                "url": "mxc://example.org/full",
+                "info": { "thumbnail_url": "mxc://example.org/small" }
+            }))
+            .unwrap();
+            let (source, name) = media_source(&content.msgtype).unwrap();
+            assert_eq!(name, "original.pdf");
+            assert_eq!(preview::uri(source).as_str(), "mxc://example.org/full");
+        }
+        assert!(media_source(&RoomMessageEventContent::text_plain("not a file").msgtype).is_none());
     }
 }

@@ -14,7 +14,13 @@ use crate::{
     verification::Step,
 };
 
-pub(crate) const TIMELINE: &str = "main.workspace.content.detail.timeline";
+fn timeline_key(generation: u64) -> String {
+    format!("timeline-{generation}")
+}
+
+pub(crate) fn timeline_id(generation: u64) -> String {
+    format!("main.workspace.content.detail.{}", timeline_key(generation))
+}
 
 // Tern's screen main has 6px of padding on each vertical edge. Fit its
 // content box, not its padding box, or main gains its own scroll range.
@@ -287,6 +293,7 @@ pub(crate) fn build(app: &App) -> View<Msg> {
             }
             dock.push(tray.into());
         }
+        dock.extend(crate::receipts::indicator(selected, &chat.user));
         dock.push(composer.into());
         view = view.dock(dock);
     } else if chat.selected.is_none() {
@@ -483,6 +490,21 @@ fn room_view(app: &App, chat: &Chat) -> Node<Msg> {
     content.into()
 }
 
+fn room_avatar(chat: &Chat, room: &crate::matrix::Room) -> Node<Msg> {
+    let mut avatar = ui::avatar(room.name.as_str())
+        .key("avatar")
+        .seed(room.id.as_str())
+        .size("sm");
+    if let Some(Some(blob)) = room
+        .avatar
+        .as_ref()
+        .and_then(|uri| chat.room_avatars.get(uri))
+    {
+        avatar = avatar.blob(blob.as_str());
+    }
+    avatar.into()
+}
+
 fn room_list(app: &App, chat: &Chat) -> Node<Msg> {
     let mut rooms = ui::scroll()
         .key("list")
@@ -507,12 +529,7 @@ fn room_list(app: &App, chat: &Chat) -> Node<Msg> {
             let selected = chat.selected.as_ref().is_some_and(|s| s.token.room == r.id);
             let mut row = ui::row().key(r.id.as_str()).gap("xs").align("center");
             if app.avatars {
-                row = row.child(
-                    ui::avatar(r.name.as_str())
-                        .key("avatar")
-                        .seed(r.id.as_str())
-                        .size("sm"),
-                );
+                row = row.child(room_avatar(chat, r));
             }
             row.child(
                 ui::button(r.name.as_str())
@@ -520,9 +537,11 @@ fn room_list(app: &App, chat: &Chat) -> Node<Msg> {
                     .title(r.id.as_str())
                     .variant("quiet")
                     .grow(1.0)
+                    .min(Bound::w(Extent::Ch(0.0)))
                     .on(selected)
                     .on_click(Msg::Open(r.id.clone())),
             )
+            .child(ui::badge(r.category()).key("category"))
         }));
     }
     let sidebar = ui::col()
@@ -555,7 +574,10 @@ fn room_detail(app: &App, chat: &Chat) -> Node<Msg> {
     };
     let room = chat.rooms.iter().find(|r| r.id == selected.token.room);
     let name = room.map_or(selected.token.room.as_str(), |r| r.name.as_str());
-    let mut head = ui::row().key("room").gap("sm").align("center");
+    let mut head = ui::row()
+        .key("room")
+        .gap(if app.narrow() { "xs" } else { "sm" })
+        .align("center");
     if app.narrow() {
         head = head.child(
             ui::button("Rooms")
@@ -564,21 +586,23 @@ fn room_detail(app: &App, chat: &Chat) -> Node<Msg> {
                 .size("sm")
                 .on_click(Msg::BrowseRooms),
         );
-    } else if app.avatars {
-        head = head.child(
-            ui::avatar(name)
-                .key("avatar")
-                .seed(selected.token.room.as_str())
-                .size("sm"),
-        );
+    }
+    if app.avatars
+        && let Some(room) = room
+    {
+        head = head.child(room_avatar(chat, room));
     }
     head = head.child(
         ui::text(spans![ui::span(name).style("strong")])
             .key("label")
             .title(selected.token.room.as_str())
             .grow(1.0)
+            .min(Bound::w(Extent::Ch(0.0)))
             .lines(1u32),
     );
+    if let Some(room) = room {
+        head = head.child(ui::badge(room.category()).key("category"));
+    }
     let Some(entries) = &selected.entries else {
         return detail
             .child(head)
@@ -614,7 +638,8 @@ fn room_detail(app: &App, chat: &Chat) -> Node<Msg> {
         )
     };
     let mut timeline = ui::scroll()
-        .key("timeline")
+        .key(timeline_key(selected.token.generation))
+        .prop("report", true)
         .stick("end")
         .noun("message")
         .gap(if app.native_messages { "none" } else { "md" })
@@ -677,6 +702,7 @@ fn message(app: &App, chat: &Chat, selected: &Selected, entry: Entry<'_>) -> Nod
         avatar
     };
     let mut body = ui::col().key("body").gap("xs");
+    let action_key: Option<std::sync::Arc<str>> = entry.event.event_id().map(|_| entry.key.into());
     if let Some(reply) = entry.event.content().in_reply_to() {
         let label = if let TimelineDetails::Ready(target) = &reply.event {
             let author = match &target.sender_profile {
@@ -736,6 +762,24 @@ fn message(app: &App, chat: &Chat, selected: &Selected, entry: Entry<'_>) -> Nod
                 body = body.child(rich_text::render("caption", entry.body, entry.formatted));
             }
         }
+    } else if let Some(key) = &action_key
+        && let Some(filename) = crate::slash_messages::attachment_name(entry.event)
+    {
+        let name = crate::slash_messages::safe_filename(filename);
+        body = body.child(
+            ui::button(format!("Open attachment · {name}"))
+                .key("open-attachment")
+                .title(name)
+                .size("sm")
+                .on_click(Msg::Message(
+                    selected.token.generation,
+                    key.clone(),
+                    MessageAction::OpenAttachment,
+                )),
+        );
+        if !entry.body.is_empty() && entry.body != filename {
+            body = body.child(rich_text::render("caption", entry.body, entry.formatted));
+        }
     } else {
         body = body.child(rich_text::render("text", entry.body, entry.formatted));
     }
@@ -752,11 +796,22 @@ fn message(app: &App, chat: &Chat, selected: &Selected, entry: Entry<'_>) -> Nod
     if current {
         row = row.mark("pick");
     }
-    if entry.event.can_be_replied_to() {
-        row = row.on_menu(
-            "reply",
-            Msg::Reply(selected.token.generation, entry.key.to_owned()),
-        );
+    use crate::message_action::MessageAction;
+    if let Some(key) = action_key {
+        for (name, action) in [
+            ("reply", MessageAction::Reply),
+            ("open-attachment", MessageAction::OpenAttachment),
+            ("edit", MessageAction::Edit),
+            ("delete", MessageAction::Delete),
+            ("view-raw-event", MessageAction::Raw),
+        ] {
+            if action.allowed(entry.event, selected.permissions.as_ref()) {
+                row = row.on_menu(
+                    name,
+                    Msg::Message(selected.token.generation, key.clone(), action),
+                );
+            }
+        }
     }
     if app.native_messages {
         let mut message = ui::message()

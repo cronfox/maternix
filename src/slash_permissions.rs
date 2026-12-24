@@ -177,9 +177,13 @@ impl RoomPermissions {
                     None
                 }
             }
-            Rule::Edit => target_sender
-                .is_some_and(|sender| sender != &**me)
-                .then_some("Only your own messages can be edited."),
+            Rule::Edit => {
+                if target_sender.is_some_and(|sender| sender != &**me) {
+                    Some("Only your own messages can be edited.")
+                } else {
+                    self.deny_rule(Rule::Message(MessageLikeEventType::RoomMessage), None)
+                }
+            }
             Rule::DiscardSession => {
                 (self.encrypted == Some(false)).then_some("This room is not encrypted.")
             }
@@ -483,6 +487,24 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn chat_edits_require_ownership_and_permission_to_send_the_wire_event() {
+        let me = user_id!("@me:example.org");
+        let other = user_id!("@other:example.org");
+        let mut levels = levels();
+        levels.events.insert("m.room.encrypted".into(), 50.into());
+        let plain = RoomPermissions::new(levels.clone(), me.to_owned(), Some(false));
+        assert_eq!(plain.denial("edit", None, Some(me)), None);
+        assert!(plain.denial("edit", None, Some(other)).is_some());
+        let encrypted = RoomPermissions::new(levels.clone(), me.to_owned(), Some(true));
+        assert!(encrypted.denial("edit", None, Some(me)).is_some());
+        levels.users.insert(me.to_owned(), 50.into());
+        let moderator = RoomPermissions::new(levels, me.to_owned(), Some(true));
+        assert_eq!(moderator.denial("edit", None, Some(me)), None);
+        assert_eq!(moderator.denial("redact", None, Some(other)), None);
+        assert!(moderator.denial("edit", None, Some(other)).is_some());
     }
 
     #[test]

@@ -1,14 +1,20 @@
-use std::path::PathBuf;
-
 use tern_sdk::ui::{self, Bound, Extent, Node};
+use tokio::sync::oneshot;
 
 use crate::{
     App, Editor, Field, Msg, Secret,
     matrix::{self, Command, Selection},
     slash::{Effect, Invocation},
+    slash_messages::Downloaded,
 };
 
 pub(crate) enum Dialog {
+    Raw(crate::raw_event::RawEvent),
+    Delete {
+        origin: Selection,
+        event: ruma::OwnedEventId,
+        description: String,
+    },
     Confirm {
         origin: Option<Selection>,
         invocation: Invocation,
@@ -20,7 +26,10 @@ pub(crate) enum Dialog {
         title: String,
         text: String,
     },
-    File(PathBuf),
+    Downloading {
+        origin: Selection,
+        rx: oneshot::Receiver<Result<Downloaded, String>>,
+    },
 }
 
 impl Dialog {
@@ -77,6 +86,26 @@ impl Dialog {
             .modal(true);
         let close = ui::button("Close").on_click(Msg::CloseSlashDialog);
         match self {
+            Self::Raw(raw) => raw.view(),
+            Self::Delete { description, .. } => panel
+                .head("Delete message?")
+                .child(ui::text(description.as_str()).key("description"))
+                .child(
+                    ui::text("This removes the message for everyone and cannot be undone.")
+                        .key("warning"),
+                )
+                .foot(
+                    ui::row()
+                        .gap("sm")
+                        .justify("end")
+                        .child(ui::button("Cancel").on_click(Msg::CloseSlashDialog))
+                        .child(
+                            ui::button("Delete")
+                                .variant("danger")
+                                .on_click(Msg::SubmitSlashDialog),
+                        ),
+                )
+                .into(),
             Self::Confirm {
                 origin,
                 invocation,
@@ -166,24 +195,51 @@ impl Dialog {
                         .child(ui::text(text.as_str()).key("details")),
                 )
                 .into(),
-            Self::File(path) => {
-                let text = path.to_string_lossy();
-                let link = url::Url::from_file_path(path);
-                let mut span = ui::span(text.as_ref()).style("mono");
-                if let Ok(link) = &link {
-                    span = span.href(link.as_str());
-                }
-                panel
-                    .head("Downloaded file")
-                    .end(close)
-                    .child(ui::text(tern_sdk::spans![span]).key("file"))
-                    .into()
-            }
+            Self::Downloading { .. } => panel
+                .head("Downloading attachment…")
+                .end(ui::button("Cancel").on_click(Msg::CloseSlashDialog))
+                .into(),
         }
     }
 }
 
 impl App {
+    pub(crate) fn update_attachment(&mut self) -> bool {
+        let Some(Dialog::Downloading { origin, rx }) = &mut self.slash_dialog else {
+            return false;
+        };
+        if self
+            .chat
+            .as_ref()
+            .and_then(|chat| chat.selected.as_ref())
+            .is_none_or(|s| s.token != *origin)
+        {
+            self.close_slash_dialog();
+            return true;
+        }
+        let result = match rx.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => return false,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                Err("The attachment download was interrupted.".into())
+            }
+            Ok(result) => result,
+        };
+        match result {
+            Ok(file) => {
+                let command = Command::ShowAttachment(origin.clone(), file);
+                self.close_slash_dialog();
+                self.queue(command);
+            }
+            Err(text) => {
+                self.slash_dialog = Some(Dialog::Info {
+                    title: "Could not open attachment".into(),
+                    text,
+                })
+            }
+        }
+        true
+    }
+
     pub(crate) fn close_slash_dialog(&mut self) {
         if self.slash_dialog.take().is_some() {
             self.focus_pending = true;
@@ -243,6 +299,11 @@ impl App {
     }
 
     pub(crate) fn submit_slash_dialog(&mut self) {
+        if let Some(Dialog::Delete { origin, event, .. }) = &self.slash_dialog {
+            self.confirm_delete(origin.clone(), event.clone());
+            self.close_slash_dialog();
+            return;
+        }
         let Some(Dialog::Confirm {
             invocation,
             password_label,
@@ -359,7 +420,11 @@ impl App {
         match effect {
             Effect::Done(text) => self.notice = Some(text),
             Effect::Show { title, text } => self.slash_dialog = Some(Dialog::Info { title, text }),
-            Effect::File(path) => self.slash_dialog = Some(Dialog::File(path)),
+            Effect::File(file) => {
+                if let Some(origin) = origin {
+                    self.queue(Command::ShowAttachment(origin, file));
+                }
+            }
             Effect::Copy(text) => {
                 self.clipboard = Some(text);
                 self.notice = Some("Copy requested (Tern's clipboard permission applies).".into());
@@ -407,11 +472,7 @@ impl App {
             Effect::Edit(event, text) => {
                 let Some(origin) = origin else { return };
                 draft.reply = None;
-                draft.editing = Some(event);
-                draft.editor = Editor {
-                    cursor: text.encode_utf16().count(),
-                    text,
-                };
+                draft.begin_edit(event, text);
                 self.focus(Some(Field::Compose(origin.generation)));
             }
             Effect::Settings => self.action(Msg::OpenSettings),

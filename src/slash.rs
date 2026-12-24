@@ -1,4 +1,4 @@
-use std::{fmt::Write as _, path::PathBuf};
+use std::fmt::Write as _;
 
 use anyhow::{Context as _, Result, ensure};
 use matrix_sdk::{
@@ -80,7 +80,7 @@ pub(crate) enum Effect {
     Quit,
     Logout,
     Copy(String),
-    File(PathBuf),
+    File(slash_messages::Downloaded),
     VerifyDevice {
         user: OwnedUserId,
         device: OwnedDeviceId,

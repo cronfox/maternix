@@ -7,9 +7,13 @@ mod attachments;
 mod completion;
 mod editor;
 mod matrix;
+mod message_action;
+mod notification;
 mod oauth;
 mod paste;
 mod preview;
+mod raw_event;
+mod receipts;
 mod rich_text;
 mod room_picker;
 mod slash;
@@ -99,7 +103,7 @@ pub(crate) enum Msg {
     RunGlobalCommand,
     OpenImage(u64, String),
     CloseImage,
-    Reply(u64, String),
+    Message(u64, Arc<str>, message_action::MessageAction),
     CancelReply(u64),
     History,
     RetrySend(TimelineEventItemId),
@@ -138,7 +142,7 @@ pub(crate) struct Draft {
     reading_files: bool,
     sending: bool,
     reply: Option<ReplyTarget>,
-    editing: Option<OwnedEventId>,
+    editing: Option<message_action::MessageEdit>,
     mentions: BTreeSet<OwnedUserId>,
 }
 
@@ -198,6 +202,7 @@ pub(crate) struct Selected {
     scroll: Option<ScrollBy>,
     start_reached: bool,
     reader: TimelineReader,
+    read: receipts::ReadState,
     target: Option<OwnedEventId>,
 }
 
@@ -214,6 +219,10 @@ fn current_image<'a>(
 }
 
 impl Selected {
+    fn can_load_history(&self) -> bool {
+        !self.loading_history && !self.start_reached && self.entries.is_some()
+    }
+
     fn slash_sender(
         &self,
         name: &str,
@@ -236,10 +245,17 @@ impl Selected {
     }
 }
 
+enum TimelineReveal {
+    Selection,
+    Anchor(String),
+}
+
 #[derive(Default)]
 struct TimelineReader {
     key: Option<String>,
-    reveal: Option<RevealAt>,
+    reveal: Option<TimelineReveal>,
+    // None until a scroll report: older terminals only have the keyboard cursor.
+    at_top: Option<bool>,
 }
 
 impl TimelineReader {
@@ -266,21 +282,32 @@ impl TimelineReader {
 
     fn select(&mut self, key: &str) {
         self.key = Some(key.to_owned());
-        self.reveal = Some(RevealAt::Nearest);
+        self.reveal = Some(TimelineReveal::Selection);
+        self.at_top = None;
     }
 
     fn update<'a>(
         &mut self,
         mut before: impl Iterator<Item = &'a str>,
         mut after: impl Iterator<Item = &'a str>,
+        reading: bool,
     ) {
-        if let Some(key) = self.key.as_deref()
-            && before.next() == Some(key)
-            && after.next().is_some_and(|first| first != key)
+        // Native anchoring handles every offset except zero. Preserve the
+        // previously visible first message, not the keyboard selection.
+        let first = match self.at_top {
+            Some(true) => before.next(),
+            None if reading => self
+                .key
+                .as_deref()
+                .filter(|&key| before.next() == Some(key)),
+            _ => return,
+        };
+        if let Some(key) = first
+            && after.next().is_some_and(|head| head != key)
             && after.any(|entry| entry == key)
         {
-            // Native scroll anchoring only works away from scrollTop == 0.
-            self.reveal = Some(RevealAt::Start);
+            self.reveal = Some(TimelineReveal::Anchor(key.to_owned()));
+            self.at_top = Some(false);
         }
     }
 }
@@ -301,6 +328,7 @@ pub(crate) struct Chat {
     user: String,
     connection: Connection,
     rooms: Arc<Vec<Room>>,
+    room_avatars: HashMap<OwnedMxcUri, Option<String>>,
     selected: Option<Selected>,
     drafts: HashMap<OwnedRoomId, Draft>,
     global_command: Draft,
@@ -319,6 +347,7 @@ pub(crate) struct App {
     completion: Completion,
     slash_dialog: Option<slash_ui::Dialog>,
     clipboard: Option<String>,
+    notifications: notification::Inbox,
     quitting: bool,
     busy: bool,
     notice: Option<String>,
@@ -328,6 +357,7 @@ pub(crate) struct App {
     send_key: SendKey,
     time_zone: jiff::tz::TimeZone,
     hour12: bool,
+    pane_visible: bool,
     columns: u32,
     styles: bool,
     native_messages: bool,
@@ -366,26 +396,95 @@ impl App {
         }
     }
 
-    fn take_timeline_scroll(&mut self) -> Option<ScrollBy> {
+    fn timeline_scroll(&mut self, surface: &str, event: &Event) -> bool {
+        if event.name() != "scroll" || event.sf() != Some(surface) || self.timeline_obscured() {
+            return false;
+        }
+        let narrow = self.narrow();
+        let Some(selected) = self
+            .chat
+            .as_mut()
+            .filter(|chat| !(narrow && chat.browsing_rooms))
+            .and_then(|chat| chat.selected.as_mut())
+        else {
+            return false;
+        };
+        if event.id() != Some(view::timeline_id(selected.token.generation).as_str()) {
+            return false;
+        }
+        let Some(value) = event.raw().get("value") else {
+            return false;
+        };
+        let (Some(top), Some(view), Some(content)) = (
+            value["top"].as_f64(),
+            value["view"]["h"].as_f64(),
+            value["content"]["h"].as_f64(),
+        ) else {
+            return false;
+        };
+        if top < 0.0 || view <= 0.0 {
+            return false;
+        }
+        // Scroll positions can be fractional while viewport and content
+        // heights round to CSS pixels. Ignore programmatic jumps to the end.
+        let at_end = content - view - top <= 1.0;
+        selected.reader.at_top = Some(top == 0.0 && !at_end);
+        selected.read.at_end = at_end;
+        if at_end
+            || top >= 200.0
+            || !selected.can_load_history()
+            || selected.history_error.is_some()
+        {
+            return false;
+        }
+        self.action(Msg::History);
+        true
+    }
+
+    fn take_timeline_scroll(&mut self) -> Option<(String, ScrollBy)> {
         let narrow = self.narrow();
         let chat = self.chat.as_mut()?;
-        let scroll = chat.selected.as_mut()?.scroll.take();
+        let selected = chat.selected.as_mut()?;
+        let by = selected.scroll.take()?;
         if narrow && chat.browsing_rooms {
             return None;
         }
-        scroll
+        selected.read.at_end = by == ScrollBy::End;
+        if matches!(by, ScrollBy::PageDown | ScrollBy::End) {
+            selected.reader.at_top = Some(false);
+            selected.reader.reveal = None;
+        }
+        Some((view::timeline_id(selected.token.generation), by))
     }
 
     fn take_timeline_reveal(&mut self) -> Option<(String, RevealAt)> {
         let narrow = self.narrow();
         let chat = self.chat.as_mut()?;
         let selected = chat.selected.as_mut()?;
-        let at = selected.reader.reveal.take()?;
-        if self.focused.is_some() || (narrow && chat.browsing_rooms) {
+        let reveal = selected.reader.reveal.take()?;
+        if narrow && chat.browsing_rooms {
             return None;
         }
-        let key = view::message_key(selected.token.generation, selected.reader.key.as_deref()?);
-        Some((format!("{}.{key}", view::TIMELINE), at))
+        let (key, at) = match &reveal {
+            TimelineReveal::Anchor(key) => (key.as_str(), RevealAt::Start),
+            TimelineReveal::Selection if self.focused.is_none() => {
+                (selected.reader.key.as_deref()?, RevealAt::Nearest)
+            }
+            TimelineReveal::Selection => return None,
+        };
+        if at == RevealAt::Start
+            || selected
+                .entries
+                .as_ref()
+                .and_then(|entries| message_keys(entries).next_back())
+                != Some(key)
+        {
+            selected.read.at_end = false;
+        }
+        let generation = selected.token.generation;
+        let timeline = view::timeline_id(generation);
+        let key = view::message_key(generation, key);
+        Some((format!("{timeline}.{key}"), at))
     }
 
     fn queue(&mut self, command: Command) -> bool {
@@ -441,10 +540,21 @@ impl App {
                 scroll: None,
                 start_reached: false,
                 reader: TimelineReader::default(),
+                read: receipts::ReadState::default(),
                 target,
             });
             self.focus(None);
         }
+    }
+
+    fn timeline_obscured(&self) -> bool {
+        self.slash_dialog.is_some()
+            || self.room_picker.is_some()
+            || self.viewer().is_some()
+            || self
+                .chat
+                .as_ref()
+                .is_some_and(|chat| chat.settings.is_some())
     }
 
     fn viewer(&self) -> Option<&ImageViewer> {
@@ -498,46 +608,6 @@ impl App {
         }
     }
 
-    fn start_reply(&mut self, generation: u64, key: &str) {
-        let narrow = self.narrow();
-        let Some(chat) = self
-            .chat
-            .as_mut()
-            .filter(|chat| !(narrow && chat.browsing_rooms))
-        else {
-            return;
-        };
-        let Some(selected) = chat
-            .selected
-            .as_ref()
-            .filter(|s| s.token.generation == generation)
-        else {
-            return;
-        };
-        let Some(entry) = selected
-            .entries
-            .as_ref()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| matrix::entry(item))
-            .find(|entry| entry.key == key && entry.event.can_be_replied_to())
-        else {
-            return;
-        };
-        let Some(event) = entry.event.event_id() else {
-            return;
-        };
-        let draft = chat.drafts.entry(selected.token.room.clone()).or_default();
-        if !draft.sending && draft.editing.is_none() {
-            draft.reply = Some(ReplyTarget {
-                event: event.to_owned(),
-                author: entry.name.to_owned(),
-                excerpt: matrix::excerpt(entry.body),
-            });
-            self.focus(Some(Field::Compose(generation)));
-        }
-    }
-
     fn cancel_reply(&mut self, generation: u64) -> bool {
         let Some(chat) = self.chat.as_mut() else {
             return false;
@@ -552,15 +622,7 @@ impl App {
         chat.drafts
             .get_mut(&selected.token.room)
             .filter(|draft| !draft.sending)
-            .is_some_and(|draft| {
-                if draft.editing.take().is_some() {
-                    draft.editor = Editor::default();
-                    draft.mentions.clear();
-                    true
-                } else {
-                    draft.reply.take().is_some()
-                }
-            })
+            .is_some_and(|draft| draft.finish_edit() || draft.reply.take().is_some())
     }
 
     fn event(
@@ -578,6 +640,7 @@ impl App {
                 reauth,
             } => {
                 self.close_slash_dialog();
+                self.notifications.clear();
                 self.chat = None;
                 self.close_room_picker();
                 self.busy = false;
@@ -633,6 +696,7 @@ impl App {
                     user,
                     connection: matrix::Connection::Syncing,
                     rooms: Arc::default(),
+                    room_avatars: HashMap::new(),
                     selected: None,
                     drafts: HashMap::new(),
                     global_command: Draft::default(),
@@ -650,18 +714,35 @@ impl App {
             }
             Rooms(rooms) => {
                 let Some(chat) = &mut self.chat else { return };
+                self.notifications.retain_rooms(&rooms);
                 if chat
                     .selected
                     .as_ref()
                     .is_some_and(|s| !rooms.iter().any(|room| room.id == s.token.room))
                 {
                     chat.selected = None;
+                    if matches!(
+                        self.slash_dialog,
+                        Some(slash_ui::Dialog::Raw(_) | slash_ui::Dialog::Delete { .. })
+                    ) {
+                        self.slash_dialog = None;
+                    }
                     self.focused = None;
                     self.focus_pending = true;
                 }
                 if let Some(picker) = &mut self.room_picker {
                     picker.update_rooms(&rooms);
                 }
+                let mut avatars = HashMap::new();
+                for uri in rooms.iter().filter_map(|room| room.avatar.as_ref()) {
+                    avatars.entry(uri.clone()).or_insert_with(|| {
+                        chat.room_avatars
+                            .remove(uri)
+                            .flatten()
+                            .or_else(|| chat.selected.as_ref()?.avatars.get(uri).cloned())
+                    });
+                }
+                chat.room_avatars = avatars;
                 chat.rooms = rooms;
                 if chat.selected.is_none()
                     && self.room_picker.is_none()
@@ -679,17 +760,33 @@ impl App {
                     }
                 }
             }
+            RoomAvatar(uri, preview, _permit) => {
+                if let Some(chat) = &mut self.chat
+                    && let Some(slot) = chat.room_avatars.get_mut(&uri)
+                    && slot.is_none()
+                {
+                    *slot = publish(preview);
+                }
+            }
+            Notification(id, message) => {
+                if let Some(chat) = &self.chat
+                    && let Some(room) = chat.rooms.iter().find(|room| room.id == id)
+                {
+                    self.notifications.push(id, &room.name, message);
+                }
+            }
             Timeline(token, entries) => {
                 let Some(chat) = &mut self.chat else { return };
                 if let Some(selected) = chat.selected.as_mut().filter(|s| s.token == token) {
                     let first = selected.entries.is_none();
-                    if self.focused.is_none()
-                        && !(narrow && chat.browsing_rooms)
+                    if !(narrow && chat.browsing_rooms)
                         && let Some(previous) = &selected.entries
                     {
-                        selected
-                            .reader
-                            .update(message_keys(previous), message_keys(&entries));
+                        selected.reader.update(
+                            message_keys(previous),
+                            message_keys(&entries),
+                            self.focused.is_none(),
+                        );
                     }
                     let jump = if first {
                         selected.target.as_ref().and_then(|target| {
@@ -726,10 +823,12 @@ impl App {
                 }
             }
             Preview(token, key, preview, _permit) => {
-                let Some(selected) = self
-                    .chat
+                let Some(chat) = self.chat.as_mut() else {
+                    return;
+                };
+                let Some(selected) = chat
+                    .selected
                     .as_mut()
-                    .and_then(|chat| chat.selected.as_mut())
                     .filter(|selected| selected.token == token)
                 else {
                     return;
@@ -753,11 +852,33 @@ impl App {
                             entries.iter().any(|item| {
                                 matrix::entry(item).is_some_and(|entry| entry.avatar == Some(&*uri))
                             })
-                        }) && let Some(blob) = preview.and_then(publish)
+                        }) && let Some(blob) = chat
+                            .room_avatars
+                            .get(&uri)
+                            .cloned()
+                            .flatten()
+                            .or_else(|| preview.and_then(publish))
                         {
+                            if let Some(slot) = chat.room_avatars.get_mut(&uri)
+                                && slot.is_none()
+                            {
+                                *slot = Some(blob.clone());
+                            }
                             selected.avatars.insert(uri, blob);
                         }
                     }
+                }
+            }
+            AttachmentOpenFailed(token) => {
+                if self
+                    .chat
+                    .as_ref()
+                    .and_then(|chat| chat.selected.as_ref())
+                    .is_some_and(|s| s.token == token)
+                {
+                    self.notice = Some(
+                        "Could not open the attachment in Tern. Use /download to save it.".into(),
+                    );
                 }
             }
             OpenFailed(token) => {
@@ -816,13 +937,25 @@ impl App {
                     && let Some(draft) = chat.drafts.get_mut(&room)
                 {
                     if sent {
-                        chat.drafts.remove(&room);
+                        if !draft.finish_edit() {
+                            chat.drafts.remove(&room);
+                        }
                     } else {
                         draft.sending = false;
                         self.notice = Some(format!(
                             "Could not queue the message in {room}. Your draft was kept."
                         ));
                     }
+                }
+            }
+            Redacted(origin, result) => {
+                if self
+                    .chat
+                    .as_ref()
+                    .and_then(|chat| chat.selected.as_ref())
+                    .is_some_and(|s| s.token == origin)
+                {
+                    self.notice = Some(result.err().unwrap_or("Message deleted.").into());
                 }
             }
             QueueFailed(room, recoverable) => {
@@ -860,6 +993,23 @@ impl App {
                 }
             }
             Slash(origin, result) => self.slash_result(origin, result),
+            Receipt(token, event, success) => {
+                let selected = self
+                    .chat
+                    .as_mut()
+                    .and_then(|chat| chat.selected.as_mut())
+                    .filter(|selected| selected.token == token);
+                if success {
+                    self.notifications.read_through(
+                        &token.room,
+                        &event,
+                        selected.as_ref().and_then(|s| s.entries.as_ref()),
+                    );
+                }
+                if let Some(selected) = selected {
+                    selected.read.complete(event, success);
+                }
+            }
             History(token, result) => {
                 if let Some(s) = self
                     .chat
@@ -1146,7 +1296,7 @@ impl App {
                     self.open(room);
                 }
             }
-            Reply(generation, key) => self.start_reply(generation, &key),
+            Message(generation, key, action) => self.message_action(generation, &key, action),
             CancelReply(generation) => {
                 self.cancel_reply(generation);
             }
@@ -1205,8 +1355,16 @@ impl App {
                         Command::Upload(origin, Box::new(draft.batch(self.markdown_input)))
                     }
                     slash::Input::Message(text) => {
-                        if let Some(event) = &draft.editing {
-                            Command::EditMessage(origin, event.clone(), text.to_owned())
+                        if let Some(edit) = &draft.editing {
+                            if let Some(reason) = selected
+                                .permissions
+                                .as_ref()
+                                .and_then(|p| p.denial("edit", None, None))
+                            {
+                                self.notice = Some(reason.into());
+                                return;
+                            }
+                            Command::EditMessage(origin, edit.event.clone(), text.to_owned())
                         } else {
                             Command::Send(
                                 origin,
@@ -1289,7 +1447,7 @@ impl App {
                 else {
                     return;
                 };
-                if !s.loading_history && !s.start_reached && s.entries.is_some() {
+                if s.can_load_history() {
                     if self.tx.try_send(Command::History(s.token.clone())).is_ok() {
                         s.loading_history = true;
                         s.history_error = None;
@@ -1334,7 +1492,10 @@ impl App {
             if key.is("escape") {
                 self.close_slash_dialog();
             } else if key.is("enter") {
-                if matches!(dialog, slash_ui::Dialog::Confirm { .. }) {
+                if matches!(
+                    dialog,
+                    slash_ui::Dialog::Confirm { .. } | slash_ui::Dialog::Delete { .. }
+                ) {
                     self.submit_slash_dialog();
                 } else {
                     self.close_slash_dialog();
@@ -1417,11 +1578,10 @@ impl App {
                 }
                 if by == ScrollBy::End && self.focused.is_none() {
                     selected.reader.key = message_keys(entries).next_back().map(str::to_owned);
-                    selected.reader.reveal = None;
                 }
                 selected.scroll = Some(by);
                 if by == ScrollBy::PageUp {
-                    // Tern owns the viewport and doesn't report its top edge.
+                    // Keep Page Up useful even on terminals without scroll reports.
                     self.action(Msg::History);
                 }
                 return true;
@@ -1435,7 +1595,7 @@ impl App {
                 && let Some(key) = selected.reader.key.clone()
             {
                 let generation = selected.token.generation;
-                self.start_reply(generation, &key);
+                self.message_action(generation, &key, message_action::MessageAction::Reply);
                 return true;
             }
             if key.is("tab") || key.is("shift+tab") {
@@ -1550,6 +1710,7 @@ fn main() -> Result<()> {
         completion: Completion::default(),
         slash_dialog: None,
         clipboard: None,
+        notifications: notification::Inbox::default(),
         quitting: false,
         busy: true,
         notice: None,
@@ -1559,6 +1720,7 @@ fn main() -> Result<()> {
         send_key,
         time_zone: jiff::tz::TimeZone::system(),
         hour12: terminal.caps().hour12,
+        pane_visible: false,
         columns: terminal.caps().cols,
         styles,
         native_messages: terminal.caps().has_kind("message"),
@@ -1578,6 +1740,10 @@ fn main() -> Result<()> {
             });
             dirty = true;
         }
+        if let Some(slash_ui::Dialog::Raw(raw)) = &mut app.slash_dialog {
+            dirty |= raw.update();
+        }
+        dirty |= app.update_attachment();
         if let Some(viewer) = app
             .chat
             .as_mut()
@@ -1594,6 +1760,9 @@ fn main() -> Result<()> {
         }
         if app.quitting {
             break;
+        }
+        if let Some(report) = app.notifications.report() {
+            terminal.write_raw(report.as_bytes())?;
         }
         if let Some(text) = app.clipboard.take() {
             let encoded = base64::engine::general_purpose::STANDARD.encode(text);
@@ -1629,14 +1798,28 @@ fn main() -> Result<()> {
                     _ => (),
                 }
             }
-            if let Some(by) = app.take_timeline_scroll() {
-                terminal.scroll(screen, view::TIMELINE, by)?;
+            if let Some((id, by)) = app.take_timeline_scroll() {
+                terminal.scroll(screen, &id, by)?;
             }
             if let Some((id, at)) = app.take_timeline_reveal() {
                 terminal.reveal(screen, &id, at)?;
             }
         }
-        dirty = match terminal.next(None)? {
+        let timeout = app.poll_receipt();
+        let input = terminal.next(timeout)?;
+        // Older Tern versions may omit an initial resize. User input also
+        // establishes that this pane is visible; a background sync never does.
+        match &input {
+            Some(Input::Event(Event::Visible(v))) => app.pane_visible = v.visible,
+            Some(Input::Event(Event::Resize(r))) => {
+                if let Some(visible) = r.visible {
+                    app.pane_visible = visible;
+                }
+            }
+            Some(Input::Key(_) | Input::Msg(..)) => app.pane_visible = true,
+            _ => (),
+        }
+        dirty = match input {
             Some(Input::Key(key)) if key.is("ctrl+c") || key.is("ctrl+d") => break,
             Some(Input::Key(key)) => app.key(&key),
             Some(Input::Msg(Msg::Edit(field), Event::Edit(edit))) => {
@@ -1657,7 +1840,7 @@ fn main() -> Result<()> {
                 app.resize(terminal.caps().cols);
                 true
             }
-            Some(Input::Event(_)) => false,
+            Some(Input::Event(event)) => app.timeline_scroll(terminal.surface_id(screen), &event),
             Some(Input::Clipboard(packet)) => {
                 let Some((generation, decoder)) = &mut paste else {
                     continue;
@@ -1683,6 +1866,10 @@ fn main() -> Result<()> {
             None => false,
         };
     }
+    app.notifications.clear();
+    if let Some(report) = app.notifications.report() {
+        terminal.write_raw(report.as_bytes())?;
+    }
     if paste.is_some() {
         terminal.write_raw(b"\x1b[?5522l")?;
     }
@@ -1694,7 +1881,7 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    fn chat_fixture() -> (App, mpsc::Receiver<Command>, Selection) {
+    pub(super) fn chat_fixture() -> (App, mpsc::Receiver<Command>, Selection) {
         let (tx, rx) = mpsc::channel(1);
         let (security, _) = mpsc::channel(1);
         let (_, security_state) = watch::channel(verification::Snapshot::default());
@@ -1711,7 +1898,10 @@ mod tests {
                 rooms: Arc::new(vec![Room {
                     id: token.room.clone(),
                     name: "General".into(),
+                    direct: false,
+                    avatar: None,
                 }]),
+                room_avatars: HashMap::new(),
                 selected: Some(Selected {
                     token: token.clone(),
                     entries: Some(Entries::new()),
@@ -1726,6 +1916,7 @@ mod tests {
                     scroll: None,
                     start_reached: false,
                     reader: TimelineReader::default(),
+                    read: receipts::ReadState::default(),
                     target: None,
                 }),
                 drafts: HashMap::new(),
@@ -1741,6 +1932,7 @@ mod tests {
             completion: Completion::default(),
             slash_dialog: None,
             clipboard: None,
+            notifications: notification::Inbox::default(),
             quitting: false,
             busy: false,
             notice: None,
@@ -1750,6 +1942,7 @@ mod tests {
             send_key: SendKey::Enter,
             time_zone: jiff::tz::TimeZone::UTC,
             hour12: false,
+            pane_visible: true,
             columns: 42,
             styles: true,
             native_messages: true,
@@ -2221,6 +2414,64 @@ mod tests {
     }
 
     #[test]
+    fn chat_room_avatar_follows_the_uri_in_the_narrow_header_and_shared_room_list() {
+        use tern_sdk::reconcile::{Doc, Tree};
+
+        fn room_row(node: &Tree, category: &str, blob: Option<&str>) -> bool {
+            let children = node.children();
+            (children
+                .iter()
+                .any(|item| item.kind() == "badge" && item.props()["text"] == category)
+                && children.iter().any(|item| {
+                    item.kind() == "avatar"
+                        && item.props()["text"] == "General"
+                        && item.props().get("blob").and_then(|id| id.as_str()) == blob
+                }))
+                || children.iter().any(|child| room_row(child, category, blob))
+        }
+        let shows_room = |app: &App, category: &str, blob: Option<&str>| {
+            let doc = Doc::from_view(view::build(app)).unwrap();
+            room_row(doc.regions()[0].as_ref().unwrap(), category, blob)
+        };
+
+        let (mut app, _, token) = chat_fixture();
+        let uri: OwnedMxcUri = "mxc://example.org/room".into();
+        let rooms = |direct, avatar| {
+            matrix::Event::Rooms(Arc::new(vec![Room {
+                id: token.room.clone(),
+                name: "General".into(),
+                direct,
+                avatar,
+            }]))
+        };
+        let completion = || {
+            matrix::Event::RoomAvatar(
+                uri.clone(),
+                matrix::Preview {
+                    data: Vec::new(),
+                    mime: "image/png",
+                    original: false,
+                },
+                Arc::new(tokio::sync::Semaphore::new(1))
+                    .try_acquire_owned()
+                    .unwrap(),
+            )
+        };
+        app.event(rooms(true, Some(uri.clone())), |_| unreachable!());
+        app.event(completion(), |_| Some("room-photo".into()));
+        assert!(shows_room(&app, "DM", Some("room-photo")));
+        app.action(Msg::BrowseRooms);
+        app.event(rooms(false, Some(uri.clone())), |_| unreachable!());
+        assert!(shows_room(&app, "Group", Some("room-photo")));
+
+        app.event(rooms(false, None), |_| unreachable!());
+        app.event(completion(), |_| panic!("published a removed avatar"));
+        assert!(shows_room(&app, "Group", None));
+        app.event(rooms(true, Some(uri.clone())), |_| unreachable!());
+        assert!(shows_room(&app, "DM", None));
+    }
+
+    #[test]
     fn chat_discarded_room_previews_are_not_published_to_tern() {
         let (mut app, _, mut token) = chat_fixture();
         token.generation += 1;
@@ -2241,6 +2492,163 @@ mod tests {
         );
     }
 
+    fn reporting_timeline(app: &App) -> String {
+        use tern_sdk::reconcile::{Doc, Tree};
+
+        fn find(node: &Tree) -> Option<&str> {
+            if node.kind() == "scroll" && node.props().get("report")?.as_bool()? {
+                return Some(node.id());
+            }
+            node.children().iter().find_map(find)
+        }
+
+        let doc = Doc::from_view(view::build(app)).unwrap();
+        find(doc.regions()[0].as_ref().unwrap()).unwrap().to_owned()
+    }
+
+    fn scroll_event(id: &str, top: f64, height: u32) -> Event {
+        let body = serde_json::json!({
+            "ev": "scroll", "sf": "screen", "id": id,
+            "value": {
+                "top": top, "left": 0,
+                "view": {"w": 480, "h": 320}, "content": {"w": 480, "h": height}
+            }
+        });
+        Event::decode(body.as_object().unwrap().clone())
+    }
+
+    #[test]
+    fn chat_scroll_requests_history_once_and_leaves_retry_to_the_user() {
+        let (mut app, mut rx, token) = chat_fixture();
+        let id = reporting_timeline(&app);
+        let near = scroll_event(&id, 199.5, 2400);
+        assert!(app.timeline_scroll("screen", &near));
+        assert!(matches!(rx.try_recv(), Ok(Command::History(s)) if s == token));
+        assert!(!app.timeline_scroll("screen", &near));
+        assert!(rx.try_recv().is_err());
+
+        app.event(
+            matrix::Event::History(token.clone(), Err("Offline")),
+            |_| unreachable!(),
+        );
+        assert!(!app.timeline_scroll("screen", &near));
+        assert!(rx.try_recv().is_err());
+        app.action(Msg::History);
+        assert!(matches!(rx.try_recv(), Ok(Command::History(s)) if s == token));
+        app.event(matrix::Event::History(token, Ok(true)), |_| unreachable!());
+        assert!(!app.timeline_scroll("screen", &near));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn chat_scroll_ignores_bottom_hidden_stale_and_malformed_reports() {
+        let (mut app, mut rx, token) = chat_fixture();
+        let id = reporting_timeline(&app);
+        let top = scroll_event(&id, 0.0, 2400);
+        assert!(!app.timeline_scroll("other", &top));
+        for event in [
+            scroll_event("main.workspace.content.list", 0.0, 2400),
+            scroll_event(&id, 200.0, 2400),
+            scroll_event(&id, 80.0, 400),
+            scroll_event(&id, 0.0, 320),
+            scroll_event(&id, 0.0, 200),
+            scroll_event(&id, -1.0, 2400),
+        ] {
+            assert!(!app.timeline_scroll("screen", &event));
+        }
+        for field in ["top", "view", "content"] {
+            let mut raw = top.raw().clone();
+            raw.get_mut("value")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(!app.timeline_scroll("screen", &Event::decode(raw)));
+        }
+        let mut raw = top.raw().clone();
+        raw.insert("ev".into(), "change".into());
+        assert!(!app.timeline_scroll("screen", &Event::decode(raw)));
+        app.action(Msg::OpenRoomPicker);
+        assert!(!app.timeline_scroll("screen", &top));
+        app.action(Msg::CloseRoomPicker);
+        app.action(Msg::BrowseRooms);
+        assert!(!app.timeline_scroll("screen", &top));
+        assert!(rx.try_recv().is_err());
+
+        app.open_room(token.room, None, true);
+        let Ok(Command::Open(next, _)) = rx.try_recv() else {
+            panic!()
+        };
+        app.event(
+            matrix::Event::Timeline(next.clone(), Entries::new()),
+            |_| unreachable!(),
+        );
+        assert!(!app.timeline_scroll("screen", &top));
+        assert!(rx.try_recv().is_err());
+        let current = reporting_timeline(&app);
+        assert_eq!(
+            app.take_timeline_scroll(),
+            Some((current.clone(), ScrollBy::End))
+        );
+        assert!(app.timeline_scroll("screen", &scroll_event(&current, 0.0, 2400)));
+        assert!(matches!(rx.try_recv(), Ok(Command::History(s)) if s == next));
+    }
+
+    #[test]
+    fn chat_scroll_anchors_exact_top_with_composer_focus_until_the_user_moves() {
+        let (mut app, mut rx, token) = chat_fixture();
+        app.key(&tern_sdk::keys::Key {
+            text: Some("unsent".into()),
+            ..tern_sdk::keys::Key::named("paste")
+        });
+        let id = reporting_timeline(&app);
+        assert!(app.timeline_scroll("screen", &scroll_event(&id, 15.0, 2400)));
+        assert!(matches!(rx.try_recv(), Ok(Command::History(s)) if s == token));
+        assert!(!app.timeline_scroll("screen", &scroll_event(&id, 0.0, 2400)));
+        let reader = &mut app.chat.as_mut().unwrap().selected.as_mut().unwrap().reader;
+        reader.key = Some("last".into());
+        let original = ["first", "last"];
+        let expanded = ["older", "first", "last"];
+        reader.update(original.into_iter(), expanded.into_iter(), false);
+        assert_eq!(reader.key.as_deref(), Some("last"));
+        assert_eq!(
+            app.take_timeline_reveal(),
+            Some((format!("{id}.1-first"), RevealAt::Start))
+        );
+        assert!(app.take_timeline_reveal().is_none());
+        assert!(app.focused == Some(Field::Compose(token.generation)));
+        assert_eq!(
+            app.chat.as_ref().unwrap().drafts[&token.room].editor.text,
+            "unsent"
+        );
+
+        assert!(!app.timeline_scroll("screen", &scroll_event(&id, 0.0, 2400)));
+        assert!(!app.timeline_scroll("screen", &scroll_event(&id, 400.0, 2400)));
+        let reader = &mut app.chat.as_mut().unwrap().selected.as_mut().unwrap().reader;
+        reader.update(
+            expanded.into_iter(),
+            ["oldest", "older", "first", "last"].into_iter(),
+            false,
+        );
+        assert!(app.take_timeline_reveal().is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn chat_scroll_explicit_end_wins_over_concurrent_history_prepend() {
+        let (mut app, _rx, _) = chat_fixture();
+        let id = reporting_timeline(&app);
+        assert!(app.timeline_scroll("screen", &scroll_event(&id, 0.0, 2400)));
+        assert!(app.key(&tern_sdk::keys::Key {
+            alt: true,
+            ..tern_sdk::keys::Key::named("end")
+        }));
+        let reader = &mut app.chat.as_mut().unwrap().selected.as_mut().unwrap().reader;
+        reader.update(["first"].into_iter(), ["older", "first"].into_iter(), false);
+        assert_eq!(app.take_timeline_scroll(), Some((id, ScrollBy::End)));
+        assert!(app.take_timeline_reveal().is_none());
+    }
+
     #[test]
     fn chat_reading_uses_message_identity_across_a_prepend() {
         let mut reader = TimelineReader::default();
@@ -2254,12 +2662,15 @@ mod tests {
         let _ = reader.reveal.take();
 
         let expanded = ["older", "first", "middle", "last"];
-        reader.update(original.into_iter(), expanded.into_iter());
-        assert_eq!(reader.reveal.take(), Some(RevealAt::Start));
+        reader.update(original.into_iter(), expanded.into_iter(), true);
+        assert!(
+            matches!(reader.reveal.take(), Some(TimelineReveal::Anchor(key)) if key == "first")
+        );
         assert_eq!(reader.key.as_deref(), Some("first"));
         reader.update(
             expanded.into_iter(),
             ["older", "first", "middle", "last", "new"].into_iter(),
+            true,
         );
         assert!(reader.reveal.is_none());
         assert!(!reader.step(expanded.into_iter(), true));
@@ -2296,19 +2707,29 @@ mod tests {
     #[test]
     fn chat_page_up_prefetches_history_without_stealing_the_draft() {
         let (mut app, mut rx, token) = chat_fixture();
+        let id = reporting_timeline(&app);
         app.key(&tern_sdk::keys::Key {
             name: "paste".into(),
             text: Some("keep this draft".into()),
             ..Default::default()
         });
         assert!(app.key(&tern_sdk::keys::Key::named("page_up")));
-        assert_eq!(app.take_timeline_scroll(), Some(ScrollBy::PageUp));
+        assert_eq!(
+            app.take_timeline_scroll(),
+            Some((id.clone(), ScrollBy::PageUp))
+        );
         assert!(matches!(rx.try_recv(), Ok(Command::History(s)) if s == token));
         assert!(app.key(&tern_sdk::keys::Key::named("page_up")));
-        assert_eq!(app.take_timeline_scroll(), Some(ScrollBy::PageUp));
+        assert_eq!(
+            app.take_timeline_scroll(),
+            Some((id.clone(), ScrollBy::PageUp))
+        );
         assert!(rx.try_recv().is_err());
         assert!(app.key(&tern_sdk::keys::Key::named("page_down")));
-        assert_eq!(app.take_timeline_scroll(), Some(ScrollBy::PageDown));
+        assert_eq!(
+            app.take_timeline_scroll(),
+            Some((id.clone(), ScrollBy::PageDown))
+        );
         assert!(matches!(app.focused, Some(Field::Compose(1))));
         assert_eq!(
             app.chat.as_ref().unwrap().drafts[&token.room].editor.text,
@@ -2317,7 +2738,10 @@ mod tests {
         assert!(rx.try_recv().is_err());
         app.event(matrix::Event::History(token, Ok(true)), |_| unreachable!());
         assert!(app.key(&tern_sdk::keys::Key::named("page_up")));
-        assert_eq!(app.take_timeline_scroll(), Some(ScrollBy::PageUp));
+        assert_eq!(
+            app.take_timeline_scroll(),
+            Some((id.clone(), ScrollBy::PageUp))
+        );
         assert!(rx.try_recv().is_err());
     }
 
@@ -2506,7 +2930,10 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Ok(Command::Send(s, body, None, false, None)) if s == token && body == "hello")
         );
-        assert_eq!(app.take_timeline_scroll(), Some(ScrollBy::End));
+        assert_eq!(
+            app.take_timeline_scroll(),
+            Some((reporting_timeline(&app), ScrollBy::End))
+        );
         app.event(
             matrix::Event::Timeline(token, Entries::new()),
             |_| unreachable!(),
